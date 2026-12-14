@@ -14,7 +14,7 @@ def quantize_reference(x):
     b=x.reshape(x.shape[0],-1,32)
     finite=torch.isfinite(b).all(-1,keepdim=True)
     a=b.abs().amax(-1,keepdim=True)
-    d=(a/127).clamp(max=65504)
+    d=(a/torch.full_like(a,127.)).clamp(max=65504)
     v=b/torch.where(d>0,d,1)
     a0=v.abs().floor()
     q=(a0+(v.abs()-a0>=0.5).to(v.dtype))*v.sign()

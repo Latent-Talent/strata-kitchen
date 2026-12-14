@@ -100,6 +100,6 @@ def test_contract(cuda_extension):
     plan,mid,parts,out,xq,hq=q81_workspace(spec,2,2,dev)
     op=torch.ops.strata_kitchen.packed_q81_moe_out
     with pytest.raises(RuntimeError,match="scratch geometry"):
-        op(raw,x,i,w,plan,mid,parts,out,xq[:,:-1],hq,0,2,1)
+        op(raw,x,i,w,plan,mid,parts,out,xq[:,:-1].contiguous(),hq,0,2,1)
     with pytest.raises(RuntimeError,match="overlaps"):
         op(raw,x,i,w,plan,mid,parts,x,xq,hq,0,2,1)
