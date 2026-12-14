@@ -25,7 +25,7 @@ def fork_state(state):
         kv=dict(state.kv),ple_conv=dict(state.ple_conv),valid=True)
 
 def pick(y):
-    # One device-to-host transfer for both validity and argmax.
+    # Reject nonfinite maxima before selecting the token.
     v,i=y[-1].max(-1)
     if not bool(torch.isfinite(v)):raise RuntimeError("Nonfinite maximum logit")
     return int(i)
@@ -126,6 +126,8 @@ def generate(model,ids,stops,max_new,check,speculative=False,temperature=0.0,see
             "draft_seed_seconds":draft_seed,"target_calls":calls,"target_token_rows":rows}
 
 def run_prompts(model,tokenizer,stops,prompt,max_new,run_suite,repeats,include_fast,temperature,check,save,report,snapshot):
+    if not 1<=max_new<=256 or not 0.0<=temperature<=2.0:
+        raise ValueError("Invalid generation settings")
     prompts=[prompt.strip()]
     if not prompts[0]:raise ValueError("Prompt must not be empty")
     if run_suite:prompts.extend(SUITE)

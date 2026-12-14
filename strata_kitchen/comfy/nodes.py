@@ -124,7 +124,14 @@ class StrataKitchenCheckpointBenchmark:
             from .checkpoint_benchmark import run_checkpoint
             path,report=run_checkpoint(folder_paths.get_output_directory(),model_path,layers,iterations,repeats,include_fused)
         else:raise ValueError("Unknown checkpoint benchmark profile")
-        return {"ui":{"text":[f"{report['status'].upper()} — upload {path}"]},"result":(str(path),report["status"])}
+        messages=[f"{report['status'].upper()} — upload {path}"]
+        for item in report.get("prompt_benchmarks",[]):
+            for run in item["runs"]:
+                if run["repeat"]!=0:continue
+                rate=run["decode_tokens_per_second"]
+                rate_text=f"{rate:.2f} t/s" if rate is not None else "no decode rate"
+                messages.append(f"{item['prompt']}\n[{run['mode']} / {run['kind']} / {rate_text}]\n{run['response']}")
+        return {"ui":{"text":messages},"result":(str(path),report["status"])}
 
 
 NODE_CLASS_MAPPINGS = {

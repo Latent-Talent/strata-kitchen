@@ -93,3 +93,5 @@ acceptance and token equality. Fast mode can change target arithmetic at
 different batch widths: divergent output is flagged, speedup withheld.
 No quality or independent engine parity claim. Two repeats maximum.
 Python-only, no CUDA rebuild. Existing model benchmark retained.
+
+Prompt outputs are also emitted in the node UI and console. CPU toy-model regressions exercise mutable-state rollback, accepted-prefix refresh and accepted EOS, independent of the GPU model. Actual tokenizer and speculative generation still require hardware qualification.
