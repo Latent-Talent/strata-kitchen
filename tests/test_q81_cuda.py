@@ -31,7 +31,8 @@ def test_quant(cuda_extension,kind):
 
 @pytest.mark.parametrize("gu,dn",[("Q4_K","IQ3_S"),("IQ4_XS","Q4_K"),("IQ3_S","IQ4_XS")])
 @pytest.mark.parametrize("t,k,pattern",[(1,3,"spread"),(5,4,"hot"),(7,3,"spread")])
-def test_q81_routed(cuda_extension,gu,dn,t,k,pattern):
+@pytest.mark.parametrize("group32",[False,True])
+def test_q81_routed(cuda_extension,gu,dn,t,k,pattern,group32):
     spec=ExpertSpec(8,256,512,gu,dn)
     cpu=make_bank(spec)
     x,i,w=inputs(spec,t,k,pattern=pattern)
@@ -39,7 +40,7 @@ def test_q81_routed(cuda_extension,gu,dn,t,k,pattern):
     raw=cpu.to(dev);a,ids,scores=(v.to(dev) for v in (x,i,w))
     plan,mid,parts,out,xq,hq=q81_workspace(spec,t,k,dev)
     for tile in (1,4):
-        q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq,tile=tile)
+        q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq,tile=tile,group32=group32)
         compare_codes(xq,x)
         compare_codes(hq,mid.reshape(t*k,spec.intermediate))
         m,p,y=staged_reference(cpu,spec,xq.cpu(),hq.cpu(),i,w)
@@ -54,14 +55,15 @@ def test_q81_routed(cuda_extension,gu,dn,t,k,pattern):
         assert pp[2*spec.experts+2:2*spec.experts+2+len(entries)]==entries
     assert torch.equal(raw.cpu(),cpu)
 
-def test_real_geometry_and_graph(cuda_extension):
+@pytest.mark.parametrize("group32",[False,True])
+def test_real_geometry_and_graph(cuda_extension,group32):
     spec=ExpertSpec(8,2048,512,"IQ3_S","Q4_K")
     dev=cuda_extension
     cpu=make_bank(spec)
     x,i,w=inputs(spec,4,8,pattern="hot")
     raw=cpu.to(dev);a,ids,scores=(v.to(dev) for v in (x,i,w))
     plan,mid,parts,out,xq,hq=q81_workspace(spec,4,8,dev)
-    def run():q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq)
+    def run():q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq,group32=group32)
     stream=torch.cuda.Stream(device=dev)
     stream.wait_stream(torch.cuda.current_stream(dev))
     with torch.cuda.stream(stream):run()
@@ -84,7 +86,8 @@ def test_real_geometry_and_graph(cuda_extension):
         torch.cuda.synchronize(dev)
         graph.reset()
 
-def test_invalid_route(cuda_extension):
+@pytest.mark.parametrize("group32",[False,True])
+def test_invalid_route(cuda_extension,group32):
     dev=cuda_extension
     spec=ExpertSpec(3,256,256,"Q4_K","IQ3_S")
     raw=make_bank(spec).to(dev)
@@ -92,7 +95,7 @@ def test_invalid_route(cuda_extension):
     ids=torch.tensor([[0,-1]],device=dev)
     scores=torch.ones(1,2,device=dev)
     plan,mid,parts,out,xq,hq=q81_workspace(spec,1,2,dev)
-    q81_moe_out(raw,spec,x,ids,scores,plan,mid,parts,out,xq,hq)
+    q81_moe_out(raw,spec,x,ids,scores,plan,mid,parts,out,xq,hq,group32=group32)
     assert torch.isnan(out).all()
     assert not hq[1].any()
 
@@ -136,3 +139,24 @@ def test_header_alignment(cuda_extension):
     with pytest.raises(RuntimeError,match="header alignment"):
         q81_out(x,q)
     assert (raw==0xA5).all()
+
+
+def test_group32_large_route_plan(cuda_extension):
+    spec=ExpertSpec(256,256,256,"IQ3_S","IQ4_XS")
+    cpu=make_bank(spec)
+    dev=cuda_extension
+    x,ids,scores=inputs(spec,64,8)
+    raw=cpu.to(dev);a,i,w=(v.to(dev) for v in (x,ids,scores))
+    plan,mid,parts,out,xq,hq=q81_workspace(spec,64,8,dev)
+    q81_moe_out(raw,spec,a,i,w,plan,mid,parts,out,xq,hq,group32=True)
+    groups,starts,entries=host_plan(ids,spec.experts)
+    pp=plan.cpu().tolist()
+    assert pp[0]==len(groups)
+    assert pp[1:1+len(groups)]==groups
+    assert pp[257:257+len(starts)]==starts
+    assert pp[514:514+len(entries)]==entries
+    compare_codes(xq,x)
+    compare_codes(hq,mid.reshape(-1,256))
+    for t in (0,31,63):
+        m,p,y=staged_reference(cpu,spec,xq[t:t+1].cpu(),hq[t*8:(t+1)*8].cpu(),ids[t:t+1],scores[t:t+1])
+        check_parity(mid[t:t+1],m);check_parity(parts[t:t+1],p);check_parity(out[t:t+1],y)

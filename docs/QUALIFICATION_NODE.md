@@ -39,3 +39,5 @@ Seven stages (five active_only). Runtime preflight, routed CPU reference and pro
 ## Q8_1 Phase 5 (default)
 
 Select q81_phase5. Seven stages (five active_only), matched DP4A vs grouped FP32 timings, separate quantization delta and staged reference parity, live native lease. Rebuild first. Full includes 29 stages (20 active_only). See [Q8 phase](Q8_PHASE.md).
+
+Q8_1 optimization update: the q81_phase5 profile now includes the full-group DP4A candidate, six matched paths and 256-expert/64-token cases. Rebuild and use the same profile. See Q8_PHASE.md.

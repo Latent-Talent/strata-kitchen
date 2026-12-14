@@ -14,11 +14,10 @@ def run_q81_probe(cycles):
     import comfy.model_patcher as mp
     device=torch.device(mm.get_torch_device())
     pending=_pending(mm)
-    # 32 experts at Qwen4-relevant dimensions, a bank exceeding one 32 MiB
-    # native page. No dense GPU weight materialization.
-    spec=ExpertSpec(32,2048,512,"IQ3_S","Q4_K")
+    # Full 256-expert geometry; only selected experts are decoded by the CPU oracle.
+    spec=ExpertSpec(256,2048,512,"IQ3_S","Q4_K")
     cpu=make_bank(spec,303)
-    x,ids,scores=inputs(spec,4,8,pattern="hot")
+    x,ids,scores=inputs(spec,4,8,pattern="spread")
     a,i,w=(v.to(device) for v in (x,ids,scores))
     plan,mid,parts,out,xq,hq=q81_workspace(spec,4,8,device)
     class Bank(torch.nn.Module):
@@ -46,7 +45,7 @@ def run_q81_probe(cycles):
                 spec.validate(weight)
                 if cycle==0 and not torch.equal(weight.cpu(),cpu):
                     raise RuntimeError("Native lease altered bytes")
-                q81_moe_out(weight,spec,a,i,w,plan,mid,parts,out,xq,hq)
+                q81_moe_out(weight,spec,a,i,w,plan,mid,parts,out,xq,hq,group32=True)
                 del weight
             # Synchronize only after releasing the native cast lease.
             torch.cuda.synchronize(device)
@@ -68,7 +67,7 @@ def run_q81_probe(cycles):
         c["vbar_present"] and c["native_reported_freed_bytes"]>0 and
         c["after_unload"]["native_loaded_bytes"]<c["after_cast"]["native_loaded_bytes"] for c in records))
     return {"status":"passed" if passed else "inconclusive",
-            "scope":"synthetic combined expert bank, single native cast lease, grouped Q8_1 DP4A MoE",
+            "scope":"synthetic combined expert bank, single native cast lease, full-group Q8_1 DP4A MoE",
             "experts":spec.experts,"hidden":spec.hidden,"intermediate":spec.intermediate,
             "gate_up_format":spec.gate_up_format,"down_format":spec.down_format,
             "packed_bytes":cpu.nbytes,"cycles":records,"final":final}

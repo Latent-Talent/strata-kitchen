@@ -11,11 +11,12 @@ def run(args):
     if torch.cuda.get_device_capability(dev)!=(8,9):raise RuntimeError("SM89 required")
     load_extension(args.extension)
     results=[]
-    for gu in ("Q4_K","IQ4_XS","IQ3_S"):
-        spec=ExpertSpec(32,2048,512,gu,"Q4_K")
+    for gu,experts in (("Q4_K",32),("IQ4_XS",32),("IQ3_S",32),("IQ3_S",256)):
+        spec=ExpertSpec(experts,2048,512,gu,"Q4_K")
         cpu=make_bank(spec)
         raw=cpu.to(dev)
-        for t,pattern in ((1,"spread"),(4,"hot"),(4,"spread"),(16,"hot"),(16,"spread")):
+        configs=((1,"spread"),(4,"hot"),(4,"spread"),(16,"hot"),(16,"spread")) if experts==32 else ((1,"spread"),(4,"spread"),(16,"spread"),(64,"spread"))
+        for t,pattern in configs:
             x,ids,scores=inputs(spec,t,8,pattern=pattern)
             a,i,w=(v.to(dev) for v in (x,ids,scores))
             plan,mid,parts,out,xq,hq=q81_workspace(spec,t,8,dev)
@@ -23,9 +24,11 @@ def run(args):
             def f4():grouped_out(raw,spec,a,i,w,plan,mid,parts,out,tile=4)
             def q1():q81_moe_out(raw,spec,a,i,w,plan,mid,parts,out,xq,hq,tile=1)
             def q4():q81_moe_out(raw,spec,a,i,w,plan,mid,parts,out,xq,hq,tile=4)
+            def g1():q81_moe_out(raw,spec,a,i,w,plan,mid,parts,out,xq,hq,tile=1,group32=True)
+            def g4():q81_moe_out(raw,spec,a,i,w,plan,mid,parts,out,xq,hq,tile=4,group32=True)
             f1(); fp=out.clone()
             errors={}
-            for name,fn in (("q81_1",q1),("q81_4",q4)):
+            for name,fn in (("q81_1",q1),("q81_4",q4),("group32_1",g1),("group32_4",g4)):
                 fn()
                 # Validate the first token against the independently decoded
                 # quantized input and intermediate image, not FP32 inference.
@@ -35,21 +38,25 @@ def run(args):
                     "activation_quantization_delta":((out-fp).abs().amax(-1)/fp.abs().amax(-1).clamp_min(1)).max().item(),
                     "input_code_bytes_different":int((xq.cpu()!=quantize_reference(x)).sum()),
                     "mid_code_bytes_different":int((hq.cpu()!=quantize_reference(mid.reshape(-1,spec.intermediate).cpu())).sum())}
-            order=[("fp32_1",f1),("fp32_4",f4),("q81_1",q1),("q81_4",q4)]
+                if errors[name]["input_code_bytes_different"] or errors[name]["mid_code_bytes_different"]:
+                    raise RuntimeError("Q8_1 benchmark code parity failed: "+name)
+            order=[("fp32_1",f1),("fp32_4",f4),("q81_1",q1),("q81_4",q4),("group32_1",g1),("group32_4",g4)]
             if len(results)%2:order.reverse()
             times={name:measure(fn,dev,args.iterations,args.repeats) for name,fn in order}
             auto="q81_1" if t==1 else "q81_4"
             baseline=min(times["fp32_1"]["wall_us"],times["fp32_4"]["wall_us"])
             groups,_,_=host_plan(ids,spec.experts)
             results.append({"gate_up_format":gu,"down_format":"Q4_K","tokens":t,"routing":pattern,"top_k":8,
-                "experts":32,"hidden":2048,"intermediate":512,"active_groups":len(groups),
+                "experts":experts,"hidden":2048,"intermediate":512,"active_groups":len(groups),
                 "q81_extra_scratch_bytes":xq.nbytes+hq.nbytes,"packed_bytes":raw.nbytes,
                 "auto_tile":auto,"auto_speedup_vs_best_fp32":baseline/times[auto]["wall_us"],
                 "best_q81_speedup_vs_best_fp32":baseline/min(times["q81_1"]["wall_us"],times["q81_4"]["wall_us"]),
+                "best_group32_speedup_vs_best_fp32":baseline/min(times["group32_1"]["wall_us"],times["group32_4"]["wall_us"]),
+                "best_group32_speedup_vs_best_q81":min(times["q81_1"]["wall_us"],times["q81_4"]["wall_us"])/min(times["group32_1"]["wall_us"],times["group32_4"]["wall_us"]),
                 "errors":errors,**times})
             del a,i,w,plan,mid,parts,out,xq,hq,fp
         del raw,cpu
-    return {"scope":"synthetic Q8_1 DP4A grouped expert layer, not upstream bitwise dot parity or LLM throughput",
+    return {"scope":"synthetic Q8_1 DP4A grouped expert layer; legacy partial-dot vs full-group integer accumulation, not upstream bitwise dot parity or LLM throughput",
         "allocator":torch.cuda.get_allocator_backend(),"gpu":torch.cuda.get_device_name(dev),"torch":str(torch.__version__),
         "iterations":args.iterations,"repeats":args.repeats,"results":results}
 
