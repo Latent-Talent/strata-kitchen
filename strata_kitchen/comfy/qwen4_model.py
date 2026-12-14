@@ -179,6 +179,7 @@ class Qwen4TextModel(torch.nn.Module):
         self.mode=mode
         self.gdn_mode="step"
         self.attention_mode="repeat"
+        self.profile_callback=None
         if ckpt.architecture!="qwen4exp" or ckpt.nextn_predict_layers!=1:raise ValueError("Expected qwen4exp with one MTP block")
         reader=ckpt.readers[0];prefix=ckpt.architecture+"."
         def get(key,default=None):
@@ -367,18 +368,30 @@ class Qwen4TextModel(torch.nn.Module):
         routed=v.expert(x,ids,score)
         shared=v.linear("ffn_down_shexp.weight",F.silu(v.linear("ffn_gate_shexp.weight",x))*v.linear("ffn_up_shexp.weight",x))
         return routed+shared*v.linear("ffn_gate_inp_shexp.weight",x).sigmoid()[:,None]
+    def _mark(self,label):
+        if self.profile_callback is not None:self.profile_callback(label)
+
     def block(self,slab,h,state,i,positions,ple=None):
         import comfy.ops as ops
+        self._mark("lease_begin")
         with ops.CastBiasWeightContext(slab.bank,input=None,dtype=torch.uint8,device=h.device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
             if bias is not None or raw.device!=h.device:raise RuntimeError("Invalid layer slab lease")
+            self._mark("lease_acquired")
             v=SlabView(slab,raw,self.mode)
-            if ple is not None:h=self.ple(v,h,ple,state,i)
+            if ple is not None:
+                h=self.ple(v,h,ple,state,i)
+                self._mark("ple_done")
             x,inj=self.mix(v,h,"hc_attn")
+            self._mark("hc_attn_done")
             y=self.recurrent(v,x,state,i) if "attn_qkv_gate.weight" in slab.entries else self.attention(v,x,state,i,positions)
             h=self.combine(h,y,inj)
+            self._mark("attention_done")
             x,inj=self.mix(v,h,"hc_ffn")
+            self._mark("hc_ffn_done")
             h=self.combine(h,self.ffn(v,x),inj)
+            self._mark("ffn_done")
             del v,raw
+        self._mark("lease_released")
         return h
     def logits(self,h,mtp=False):
         import comfy.ops as ops
@@ -398,15 +411,19 @@ class Qwen4TextModel(torch.nn.Module):
         if not state.valid or not tokens or state.position+len(tokens)>self.max_context or any(t<0 or t>=self.vocab for t in tokens):raise ValueError("Invalid request or short-context limit")
         # Invalidate until the whole operation commits; never reuse state on failure.
         state.valid=False
+        self._mark("embedding_begin")
         e=self.ple_embed(tokens,state.tokens)
         h=self.embed(tokens)[:,None,:].expand(-1,self.hc,-1).contiguous()
+        self._mark("embedding_done")
         pos=torch.arange(state.position,state.position+len(tokens),device=h.device)
         for i,slab in enumerate(self.blocks[:-1]):
             check()
             try:h=self.block(slab,h,state,i,pos,e if i==self.ple_layer else None)
             except Exception as exc:raise RuntimeError(f"Base layer {i}: {exc}") from exc
             if on_layer is not None:on_layer(i,h)
+        self._mark("head_begin")
         logits=self.logits(h if all_logits else h[-1:])
+        self._mark("head_done")
         state.position+=len(tokens);state.tokens=(state.tokens+list(tokens))[-self.ple_hash.ngram+1:]
         state.valid=True
         return logits,h

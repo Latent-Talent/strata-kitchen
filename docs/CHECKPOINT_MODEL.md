@@ -121,3 +121,5 @@ Ranking eligibility requires exact matched output and complete repeats.
 Long-context QSA, graph replay over leased weights, external reference
 engine logits, and speculative sampling explicitly deferred. Rebuild
 required for GDN op. No change to installed ComfyUI or allocator.
+
+Comprehensive/exhaustive also measure standalone GDN graph replay (no model lease capture), per-operation stream intervals, peak Torch reserve, full native eviction/reload and FP32 logit parity. Native residency and driver headroom are checked after each recoverable case. Fatal errors terminate the suite with its partial JSON intact. The full model is not reassembled between cases. Existing saved workflows may retain prior widget values; newly created nodes use the updated defaults.

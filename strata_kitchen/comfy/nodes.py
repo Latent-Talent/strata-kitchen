@@ -101,8 +101,8 @@ class StrataKitchenCheckpointBenchmark:
         import folder_paths
         if profile in ("quick","comprehensive","exhaustive","prompts"):
             from comfy.utils import ProgressBar
-            from .model_benchmark import run_model,PROMPT_STAGES
-            progress=ProgressBar(len(PROMPT_STAGES))
+            from .model_benchmark import run_model,PROMPT_STAGES,AUTONOMOUS_STAGES
+            progress=ProgressBar(len(PROMPT_STAGES if profile=="prompts" else AUTONOMOUS_STAGES))
             options={"prompt":prompt,"max_new":max_new_tokens,"run_suite":run_suite,"temperature":temperature}
             if profile!="prompts":options["profile"]=profile
             path,report=run_model(folder_paths.get_output_directory(),model_path,iterations,repeats,include_fused,progress.update_absolute,prompt_options=options)

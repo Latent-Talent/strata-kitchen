@@ -14,6 +14,7 @@ from .headless import _unload
 log=logging.getLogger(__name__)
 STAGES=("inventory","assemble_model","gpu_admission","cpu_tables","cold_forward","chunk_parity","prefill_decode","mtp_teacher_forced","cleanup")
 PROMPT_STAGES=("inventory","assemble_model","gpu_admission","cpu_tables","prompt_responses","cleanup")
+AUTONOMOUS_STAGES=("inventory","assemble_model","gpu_admission","cpu_tables","prompt_responses","native_reload","cleanup")
 
 def finite(x):
     if not torch.isfinite(x).all():raise RuntimeError("Nonfinite model logits/hidden")
@@ -30,7 +31,8 @@ def run_model(output_dir,model_path,iterations=50,repeats=3,include_fused=False,
     import comfy.model_patcher as mp
     import comfy.memory_management as memory
     directory=Path(output_dir)/"strata-kitchen";directory.mkdir(parents=True,exist_ok=True)
-    active_stages=PROMPT_STAGES if prompt_options is not None else STAGES
+    autonomous=prompt_options is not None and "profile" in prompt_options
+    active_stages=AUTONOMOUS_STAGES if autonomous else PROMPT_STAGES if prompt_options is not None else STAGES
     path=directory/(("checkpoint-prompts-" if prompt_options is not None else "checkpoint-model-")+datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")+"-"+uuid.uuid4().hex[:8]+".json")
     report={"schema":"strata-kitchen-checkpoint-model-v1","status":"running","started_utc":_now(),
             "scope":"connected actual Qwen4exp short-context text forward, greedy token-ID decode and teacher-forced MTP; no independent reference-engine logits or speculative acceleration yet",
@@ -39,6 +41,7 @@ def run_model(output_dir,model_path,iterations=50,repeats=3,include_fused=False,
             "stages":[],"benchmarks":[],"settings":{"iterations":iterations,"repeats":repeats,"fast_candidate":include_fused}}
     if prompt_options is not None:
         report.update(schema="strata-kitchen-checkpoint-prompts-v1",scope="real GGUF-tokenized chat prompts, greedy and K1 speculative decoding, optional sampled generation; short context only; no independent reference-engine logits")
+    if autonomous:report.update(schema="strata-kitchen-autonomous-v1",scope="actual prompt responses, one-load multi-policy qualification, prefill, batched GDN, MTP depths and prefix commit, native reload; bounded context")
     model=None;patcher=None;current=None;device=None;pending=None
     def save():_write_report(path,report)
     def check():mm.throw_exception_if_processing_interrupted()
@@ -129,8 +132,13 @@ def run_model(output_dir,model_path,iterations=50,repeats=3,include_fused=False,
             stage("prompt_responses")
             if "profile" in prompt_options:
                 from .autonomous_benchmark import run_autonomous
+                def guard():
+                    _check_pending(mm,pending)
+                    m=_snapshot(patcher,device)
+                    if m["native_loaded_bytes"]<model.raw_bytes:raise RuntimeError("Lost full native model residency")
+                    if m["driver_free_bytes"]<512*1024**2:raise RuntimeError("VRAM headroom below 512 MiB")
                 run_autonomous(model,tokenizer,stops,**prompt_options,repeats=repeats,include_fast=include_fused,
-                    check=check,save=save,report=report,snapshot=lambda:_snapshot(patcher,device),guard=lambda:_check_pending(mm,pending))
+                    check=check,save=save,report=report,snapshot=lambda:_snapshot(patcher,device),guard=guard)
             else:
                 from .prompt_benchmark import run_prompts
                 run_prompts(model,tokenizer,stops,**prompt_options,repeats=repeats,include_fast=include_fused,
@@ -226,6 +234,32 @@ def run_model(output_dir,model_path,iterations=50,repeats=3,include_fused=False,
         if report["all_model_resident"]["native_loaded_bytes"]<model.raw_bytes:
             raise RuntimeError("Complete model slab residency was not retained")
         done()
+        if autonomous:
+            stage("native_reload")
+            from .autonomous_benchmark import configure
+            configure(model,"fp32_step")
+            y,h=model(tokens,RequestState(),check);ref=y.cpu();del y,h
+            synchronize()
+            before=_snapshot(patcher,device)
+            freed=patcher.partially_unload(patcher.offload_device,before["native_loaded_bytes"])
+            synchronize();evicted=_snapshot(patcher,device)
+            report["native_reload"]={"before":before,"reported_freed_bytes":int(freed),"after_eviction":evicted};save()
+            if not freed or evicted["native_loaded_bytes"]!=0:raise RuntimeError("Native reload test: incomplete eviction")
+            start=perf_counter()
+            mm.load_models_gpu([patcher],memory_required=1024**3)
+            for slab in list(model.blocks)+[model.head]:
+                check()
+                with ops.CastBiasWeightContext(slab.bank,input=None,dtype=torch.uint8,device=device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
+                    if bias is not None or raw.device!=device:raise RuntimeError("Invalid reload lease")
+                    del raw
+            synchronize();_check_pending(mm,pending)
+            report["native_reload"].update(seconds=perf_counter()-start,reloaded=_snapshot(patcher,device))
+            y,h=model(tokens,RequestState(),check);synchronize()
+            report["native_reload"]["parity"]=compare(y.cpu(),ref);save()
+            del y,h,ref,slab
+            if report["native_reload"]["reloaded"]["native_loaded_bytes"]<model.raw_bytes or report["native_reload"]["parity"]["normalized_max_error"]>0.005 or report["native_reload"]["parity"]["argmax_matches"]!=1:
+                raise RuntimeError("Native reload parity or residency failed")
+            done()
         stage("cleanup")
         _unload(mm,patcher,device);_check_pending(mm,pending)
         report["final_native"]=_snapshot(patcher,device)

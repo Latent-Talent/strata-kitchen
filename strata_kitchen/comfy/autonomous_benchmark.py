@@ -74,8 +74,9 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix"):
     if commit=="prefix" and model.gdn_mode!="window":raise ValueError("Prefix commit requires window GDN")
     target=RequestState();draft=RequestState(position=1)
     sync(model);begin=perf_counter()
-    y,h=model(ids,target,check);first=pick(y);sync(model)
-    ttft=perf_counter()-begin;prefill=ttft
+    y,h=model(ids,target,check);sync(model)
+    prefill=perf_counter()-begin;first=pick(y)
+    ttft=perf_counter()-begin
     result={"rounds":[],"draft_tried":0,"draft_accepted":0,"target_calls":0,"target_token_rows":0,"draft_seed_seconds":0.0}
     generated=[];stop=None
     if first in stops:stop=first
@@ -199,6 +200,7 @@ def gdn_gate(model,check):
                 torch.testing.assert_close(b,a,atol=2e-6,rtol=2e-5)
                 torch.testing.assert_close(out,ref,atol=2e-6,rtol=2e-5)
                 if refs:torch.testing.assert_close(tr,torch.stack(refs),atol=2e-6,rtol=2e-5)
+                max_error=(out-ref).abs().max().item()
                 samples={}
                 for method in ("step","window"):
                     ev1,ev2=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
@@ -209,7 +211,7 @@ def gdn_gate(model,check):
                         else:torch.ops.strata_kitchen.gdn_window_out(b,q,k,v,g,beta,out,tr[:0],grouped,major)
                     ev2.record();ev2.synchronize();samples[method]=ev1.elapsed_time(ev2)*100
                 rows.append({"tokens":n,"grouped":grouped,"head_major":major,"timing_us":samples,
-                             "max_out_error":(out-ref).abs().max().item()})
+                             "max_out_error":max_error})
     return rows
 
 def prefill_case(model,ids,chunk,check,profile=False):
@@ -228,6 +230,62 @@ def prefill_case(model,ids,chunk,check,profile=False):
     data={"seconds":elapsed,"tokens_per_second":len(ids)/elapsed,"host_enqueue_seconds":enqueue}
     if profile:data["layer_event_ms"]=[{"from":a[0],"to":b[0],"ms":a[1].elapsed_time(b[1])} for a,b in zip(events,events[1:])]
     return last.cpu(),data
+
+
+def operation_profile(model,ids,check):
+    events=[]
+    sync(model)
+    start=perf_counter()
+    def mark(label):
+        ev=torch.cuda.Event(enable_timing=True);ev.record()
+        events.append((label,ev,perf_counter()-start))
+    model.profile_callback=mark
+    try:
+        mark("start")
+        y,_=model(ids,RequestState(),check)
+        mark("end");sync(model)
+    finally:model.profile_callback=None
+    elapsed=perf_counter()-start
+    totals={};rows=[]
+    for a,b in zip(events,events[1:]):
+        name=b[0];ms=a[1].elapsed_time(b[1])
+        row={"from":a[0],"to":name,"event_ms":ms,"host_ms":(b[2]-a[2])*1000}
+        rows.append(row);totals[name]=totals.get(name,0.)+ms
+    return {"tokens":len(ids),"elapsed_seconds":elapsed,"total_event_ms_by_end_marker":totals,
+            "intervals":rows,"scope":"CUDA stream event intervals include launch gaps and possible host stalls, not exclusive kernel time"}
+
+def gdn_graph_probe(model,check):
+    """Graph only ordinary Torch-owned tensors; never capture AIMDO leases."""
+    dev=model.compute_device;n=8;hk=4;hv=8
+    rng=torch.Generator(device=dev).manual_seed(541)
+    rand=lambda *shape:torch.randn(*shape,device=dev,generator=rng)*0.05
+    init=rand(128,hv,128);state=init.clone();q,k=rand(n,hk,128),rand(n,hk,128)
+    v=rand(n,hv,128);g=-rand(n,hv).abs();beta=rand(n,hv).sigmoid()
+    out=torch.empty_like(v);trace=state.new_empty((0,*state.shape))
+    def launch():
+        state.copy_(init)
+        torch.ops.strata_kitchen.gdn_window_out(state,q,k,v,g,beta,out,trace,False,False)
+    launch();sync(model);expected=out.clone();expected_state=state.clone()
+    stream=torch.cuda.Stream(device=dev);graph=torch.cuda.CUDAGraph()
+    stream.wait_stream(torch.cuda.current_stream(dev))
+    with torch.cuda.stream(stream):
+        for _ in range(3):launch()
+    torch.cuda.current_stream(dev).wait_stream(stream)
+    try:
+        with torch.cuda.graph(graph,stream=stream):launch()
+        graph.replay();sync(model)
+        torch.testing.assert_close(out,expected,atol=2e-6,rtol=2e-5)
+        torch.testing.assert_close(state,expected_state,atol=2e-6,rtol=2e-5)
+        samples={}
+        for name,fn in (("eager",launch),("graph",graph.replay)):
+            check();a,b=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
+            start=perf_counter();a.record()
+            for _ in range(100):fn()
+            b.record();b.synchronize()
+            samples[name]={"stream_us":a.elapsed_time(b)*10,"wall_us":(perf_counter()-start)*10000}
+        return {"tokens":n,"timings":samples,"scope":"standalone GDN plus state reset, not full-model graph"}
+    finally:
+        sync(model);graph.reset()
 
 def run_autonomous(model,tokenizer,stops,prompt,max_new,run_suite,repeats,include_fast,temperature,
                    check,save,report,snapshot,profile="comprehensive",guard=lambda:None):
@@ -252,9 +310,13 @@ def run_autonomous(model,tokenizer,stops,prompt,max_new,run_suite,repeats,includ
             result=None
         # Arbitrary RuntimeError, CUDA failures, interruptions and lease
         # failures are intentionally fatal; do not continue a poisoned run.
+        except BaseException as exc:
+            rec.update(status="fatal",error=str(exc))
+            raise
         finally:
             rec["seconds"]=perf_counter()-start
             rec["peak_torch_allocated_bytes"]=int(torch.cuda.max_memory_allocated(model.compute_device))
+            rec["peak_torch_reserved_bytes"]=int(torch.cuda.max_memory_reserved(model.compute_device))
             rec["residency"]=snapshot();save()
         return result
     texts=[prompt.strip()]
@@ -269,6 +331,7 @@ def run_autonomous(model,tokenizer,stops,prompt,max_new,run_suite,repeats,includ
     gdn_ok=case("gdn_window_16_configurations",lambda:gdn_gate(model,check)) is not None
     # Force every partial prefix independent of real MTP acceptance.
     prefix_ok=case("forced_prefix_commit",lambda:prefix_gate(model,primary,check),gdn_ok) is not None
+    if profile!="quick":case("standalone_gdn_graph",lambda:gdn_graph_probe(model,check),gdn_ok)
     policies=["fp32_step"]+list(cfg["policies"] if include_fast else ())
     if not gdn_ok:policies=[p for p in policies if POLICIES[p][1]=="step"]
     # Chunk sweep on repeated tokenized natural-language text. Exact
@@ -293,6 +356,10 @@ def run_autonomous(model,tokenizer,stops,prompt,max_new,run_suite,repeats,includ
                 case(f"prefill/{pol}/{n}/chunk{chunk or n}",run)
     configure(model,"fast_window" if include_fast and gdn_ok else "fp32_step")
     case("layer_event_profile",lambda:prefill_case(model,primary,0,check,profile=True)[1])
+    if profile!="quick":
+        for n in (1,min(64,model.max_context)):
+            ids=(primary*((n+len(primary)-1)//len(primary)))[:n]
+            case(f"operation_event_profile/{n}",lambda:operation_profile(model,ids,check))
     # Screen all execution policies on same primary prompt; strict
     # ranking requires matching the fp32 greedy token sequence.
     baseline=None;policy_results={}
