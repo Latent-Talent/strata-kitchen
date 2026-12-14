@@ -8,8 +8,10 @@ _lock = threading.Lock()
 _loaded_path = None
 
 
-def extension_available():
-    return hasattr(torch.ops.strata_kitchen, "moe_combine_out")
+def extension_available(operator="moe_combine_out"):
+    if operator not in ("moe_combine_out", "gdn_step_out"):
+        raise ValueError("Unknown Strata operator")
+    return hasattr(torch.ops.strata_kitchen, operator)
 
 
 def load_extension(path):
@@ -21,11 +23,11 @@ def load_extension(path):
     with _lock:
         if _loaded_path == path:
             return
-        if extension_available():
+        if any(extension_available(op) for op in ("moe_combine_out", "gdn_step_out")):
             raise RuntimeError("Operator already registered; restart to change extension")
         torch.ops.load_library(str(path))
-        if not extension_available():
-            raise RuntimeError("Library did not register strata_kitchen::moe_combine_out")
+        if not all(extension_available(op) for op in ("moe_combine_out", "gdn_step_out")):
+            raise RuntimeError("Library is missing Phase 1 operators; rebuild and restart")
         _loaded_path = path
 
 
@@ -71,7 +73,7 @@ def moe_combine_out(parts, weights, out, shared=None, *, backend="native"):
     if backend not in ("native", "auto", "strata"):
         raise ValueError("Unknown backend")
     _validate(parts, weights, shared, out)
-    available = (parts.is_cuda and extension_available()
+    available = (backend != "native" and parts.is_cuda and extension_available()
                  and torch.cuda.get_device_capability(parts.device) == (8, 9))
     if backend == "strata" and not available:
         raise RuntimeError("Strata CUDA extension is not available for this input")

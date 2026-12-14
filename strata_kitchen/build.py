@@ -19,7 +19,8 @@ def build(build_dir):
     build_dir.mkdir(parents=True, exist_ok=True)
     return load(
         name="strata_kitchen_cuda",
-        sources=[str(Path(__file__).resolve().parent / "csrc" / "moe_combine.cu")],
+        sources=[str(Path(__file__).resolve().parent / "csrc" / name)
+                 for name in ("moe_combine.cu", "gdn_step.cu")],
         extra_cuda_cflags=["-O3"],
         with_cuda=True,
         is_python_module=False,

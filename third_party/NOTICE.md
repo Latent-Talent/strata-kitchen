@@ -7,3 +7,10 @@ The initial CUDA weighted expert reduction is a narrow adaptation of Strata's or
 - That file attributes the arithmetic to MIT-licensed ggml CUDA moe-weighted-reduction.cu at 3cf03257f219afbe7334045ff7c6a06ac68c627d.
 - Local changes: flatten/grid-stride token indexing, explicitly rounded multiply/FMA/add, ATen tensor validation, current Torch stream/device guard, Torch dispatcher registration, no Strata runtime headers or global configuration.
 - Applicable MIT text: STRATA-MIT.txt. No other Strata source or GGML quantization tables are imported in this phase. Future source imports require separate dependency and license review.
+
+## Gated DeltaNet recurrence
+
+- Original: [native_gdn.cu](https://github.com/Niko1221/Strata/blob/68d642db54d4e41054f74ff09d9d173dbcaa446d/engine/src/kernels/cuda/native_gdn.cu), blob 0ee3131fc3529f13b7f91bcf27a90c378356c27b.
+- The source attributes arithmetic to MIT-licensed llama.cpp gated_delta_net.cu at 3cf03257f219afbe7334045ff7c6a06ac68c627d. The associated [head pairing contract](https://github.com/Niko1221/Strata/blob/68d642db54d4e41054f74ff09d9d173dbcaa446d/engine/include/strata/kernels/gdn_pairing.hpp) distinguishes tiled GGUF from grouped HF Qwen4.
+- Adapted warp-per-column recurrence, explicit runtime choice of head pairing and state layout, ATen validation and current stream, no Strata headers or global enable flag. No fast-math build flag; validate numerical tolerance rather than promise bitwise equivalence.
+- Same MIT notices apply; no additional external code dependencies imported.
