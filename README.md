@@ -1,6 +1,6 @@
 # Strata Kitchen
 
-**Status: research/design only — 2026-12-13. No implementation, GPU compatibility or throughput claims yet.**
+**Status: Phase 1 prototype — 2026-12-13. Standalone CPU reference and experimental SM89 CUDA reduction bridge; GPU qualification pending.**
 
 An optional, in-process ComfyUI acceleration extension combining selected Strata CUDA algorithms and kernels with Comfy Kitchen's operation dispatch and ComfyUI's model/state memory management. First target: Qwen4-35B-A3B on NVIDIA Ada SM89 (RTX 4090, 24 GiB), then other native LLM architectures. The project is independent of Latent-Talent/ComfyUI-Native-LLM-API and its Qwen4 development branch.
 
@@ -57,4 +57,4 @@ A self-contained SM89 kernel proof with an existing native equivalent or a refer
 
 ## Installation
 
-Not available yet. This repository currently contains planning documentation, not a functioning custom node. No dependency installers, binaries or model weights are shipped.
+The Phase 1 development branch contains a standalone Torch operator prototype, not an installable ComfyUI node. See [Phase 1 build and qualification](docs/PHASE_1.md). No dependency installers, binaries or model weights are shipped. No ComfyUI integration or automatic acceleration yet.

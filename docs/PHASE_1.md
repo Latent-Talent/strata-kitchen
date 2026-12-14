@@ -18,9 +18,19 @@ Explicit build:
 
     python -m strata_kitchen.build
 
-The command prints STRATA_KITCHEN_EXTENSION=/absolute/path/to/library. In the same shell export that exact path (do not guess it); set the environment variable before running the next command.
+The command prints STRATA_KITCHEN_EXTENSION=/absolute/path/to/library and writes the successful build path into .build/extension-path.txt. In the same shell:
+
+    export STRATA_KITCHEN_EXTENSION="$(cat .build/extension-path.txt)"
+
+Only proceed if the build succeeded.
 
     python -m pytest -q -m cuda --require-cuda
+
+Run the matched microbenchmark only after the GPU tests pass:
+
+    python -m benchmarks.bench_moe_combine > .build/moe-combine-benchmark.json
+
+The benchmark compares the same inputs and outputs with native Torch and the CUDA operator, recording median stream and wall times. It does not measure LLM throughput.
 
 Run with the existing allocator. For explicit qualification of cudaMallocAsync, start a fresh shell/process with PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync. Do not change ComfyUI's launcher. Also qualify native allocator separately.
 

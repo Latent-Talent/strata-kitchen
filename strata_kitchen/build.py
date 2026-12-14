@@ -32,4 +32,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", default=".build")
     args = parser.parse_args()
-    print(f"STRATA_KITCHEN_EXTENSION={build(args.build_dir)}")
+    directory = Path(args.build_dir).expanduser().resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    marker = directory / "extension-path.txt"
+    marker.unlink(missing_ok=True)
+    library = Path(build(directory)).resolve(strict=True)
+    marker.write_text(str(library) + "\n", encoding="utf-8")
+    print(f"STRATA_KITCHEN_EXTENSION={library}")

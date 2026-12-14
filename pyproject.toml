@@ -14,7 +14,7 @@ dependencies = []
 include = ["strata_kitchen*"]
 
 [tool.setuptools.package-data]
-strata_kitchen = ["csrc/*.cu"]
+strata_kitchen = ["csrc/*.cu", "csrc/*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
