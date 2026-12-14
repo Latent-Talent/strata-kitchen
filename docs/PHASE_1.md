@@ -49,3 +49,17 @@ State is explicitly either [128,Hv,128] (strata) or [Hv,128,128] (head_major); t
 The CUDA implementation reuses the ordered warp reduction approach; it does not use the full Strata GDN preprocessing/output norm or Kitchen's fused/deferred multi-step contract. A model adapter must handle normalization, sigmoid/SiLU output gates, state ownership, rollback, native device and dtype conversion. A single-token recurrence benchmark is NOT a comparison with Kitchen's fused layer. Directly compare full matched layer variants including layout/dtype/preprocessing costs before automatic enablement.
 
 **Local CPU result (2026-12-13): 39 tests passed** using CPU PyTorch 2.10.0+cpu. This includes 20 additional GDN tests of both head pairings, both layouts, repeated state updates against FP64, zero beta and validation before mutation. CUDA tests added for repeated-state parity, raw op alias/dtype/layout validation, nondefault stream, live allocation accounting and request-scoped graph replay. Neither CUDA operator has been compiled or executed here; both require GPU qualification. Rebuild the extension, since old binaries expose only MoE combine. No changes to ComfyUI, Kitchen, model files or its launcher.
+
+## One-command qualification
+
+From the source checkout, activate the intended Python environment and run:
+
+    python -m strata_kitchen.qualify
+
+Runs CPU tests, explicitly builds both CUDA operators, executes strict GPU tests in separate processes with native and cudaMallocAsync allocator settings, then runs both matched microbenchmarks under each allocator. Logs and a summary JSON are written to a new .build/qualification-* directory. The GPU fixture verifies the actual allocator backend, and failures stop qualification. No automatic package installation, source modifications outside the checkout, or ComfyUI launch changes. Use --cpu-only for reference tests without a CUDA build. Do not run qualification while ComfyUI is actively generating on the GPU.
+
+The GDN benchmark can also be run directly after a successful build/export:
+
+    python -m benchmarks.bench_gdn_step
+
+Both microbenchmarks time isolated operators; neither establishes full-model throughput or AIMDO reclamation.

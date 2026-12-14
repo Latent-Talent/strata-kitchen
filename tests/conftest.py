@@ -26,5 +26,8 @@ def cuda_extension(request):
         if required:
             pytest.fail(reason)
         pytest.skip(reason)
+    expected = os.environ.get("STRATA_KITCHEN_EXPECT_ALLOCATOR")
+    if expected is not None:
+        assert torch.cuda.get_allocator_backend() == expected, "Requested allocator is not active"
     load_extension(path)
     return torch.device("cuda", torch.cuda.current_device())
