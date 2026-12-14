@@ -18,7 +18,7 @@ GATE = re.compile(r"^blk\.(\d+)\.ffn_gate_exps\.weight$")
 
 
 def split_paths(path):
-    path = Path(path).expanduser().resolve(strict=True)
+    path = Path(path).expanduser().absolute()
     if not path.is_file() or path.suffix.lower() != ".gguf":
         raise ValueError("Select a local .gguf checkpoint")
     m = SPLIT.fullmatch(path.name)
@@ -28,8 +28,10 @@ def split_paths(path):
     count = int(count)
     if not 1 <= int(first) <= count <= 128:
         raise ValueError("Invalid split filename")
-    return [(path.parent / f"{prefix}-{i:05d}-of-{count:05d}.gguf").resolve(strict=True)
-            for i in range(1, count+1)]
+    paths=[path.parent / f"{prefix}-{i:05d}-of-{count:05d}.gguf" for i in range(1,count+1)]
+    for shard in paths:
+        if not shard.is_file():raise FileNotFoundError(str(shard))
+    return paths
 
 
 def metadata(reader, key, default=None):
@@ -121,6 +123,7 @@ class Checkpoint:
         total=metadata(first,"split.tensors.count")
         if total is not None and int(total)!=len(self.tensors):
             raise ValueError("Incomplete split tensor count")
+        self.name=metadata(first,"general.name","")
         self.block_count=int(metadata(first,"qwen4_moe.block_count",0))
         self.top_k=int(metadata(first,"qwen4_moe.expert_used_count",8))
         if not 1<=self.top_k<=15:
@@ -138,7 +141,7 @@ class Checkpoint:
             self.layers.append(item)
 
     def inventory(self):
-        return {"files":self.files,"architecture":"qwen4_moe","block_count":self.block_count,
+        return {"files":self.files,"architecture":"qwen4_moe","name":self.name,"block_count":self.block_count,
                 "top_k":self.top_k,"tensor_count":len(self.tensors),
                 "tensor_types":dict(Counter(t.tensor_type.name for t in self.tensors.values())),
                 "layers":self.layers,
@@ -155,3 +158,28 @@ class Checkpoint:
         if len(chosen)>8 or not chosen or any(i not in supported for i in chosen):
             raise ValueError("Select up to eight supported base layer indices")
         return chosen
+
+
+def check_gguf_decode(tensors,layer,bank,spec):
+    """Independent gguf-py decode oracle for rows sampled across all projections."""
+    from gguf.quants import dequantize as gguf_decode
+    from .packed import PackedSpec,dequantize
+    _,(g,u,d,_)=spec_for(tensors,layer)
+    results=[]
+    for tensor,rows,cols,fmt,start in (
+        (g,spec.intermediate,spec.hidden,spec.gate_up_format,0),
+        (u,spec.intermediate,spec.hidden,spec.gate_up_format,spec.up_offset),
+        (d,spec.hidden,spec.intermediate,spec.down_format,spec.down_offset)):
+        row_spec=PackedSpec(fmt,1,cols)
+        rb=row_spec.row_bytes
+        source=raw_rows(tensor,spec.experts*rows,rb).reshape(spec.experts,rows,rb)
+        max_error=0.0
+        for e in sorted({0,spec.experts//2,spec.experts-1}):
+            for row in sorted({0,rows//2,rows-1}):
+                raw=bank[e,start+row*rb:start+(row+1)*rb].view(1,rb)
+                ref=torch.from_numpy(np.array(gguf_decode(source[e,row:row+1],tensor.tensor_type),copy=True)).reshape(1,cols)
+                actual=dequantize(raw,row_spec)
+                torch.testing.assert_close(actual,ref,atol=1e-7,rtol=2e-6)
+                max_error=max(max_error,(actual-ref).abs().max().item())
+        results.append({"tensor":tensor.name,"sampled_rows":len({0,spec.experts//2,spec.experts-1})*len({0,rows//2,rows-1}),"max_absolute_error":max_error})
+    return results

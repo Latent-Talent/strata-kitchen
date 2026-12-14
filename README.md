@@ -58,3 +58,7 @@ A self-contained SM89 kernel proof with an existing native equivalent or a refer
 ## Installation
 
 The Phase 2 development branch registers opt-in diagnostic nodes. Build the extension explicitly with the existing ComfyUI environment; see [Phase 1 build](docs/PHASE_1.md), [native integration](docs/PHASE_2.md) and [one-run Test & Benchmark node](docs/QUALIFICATION_NODE.md). No dependency installers, binaries or model weights are shipped. No automatic acceleration yet.
+
+## Actual Qwen4 GGUF checkpoint benchmarking
+
+See [Checkpoint Benchmark](docs/CHECKPOINT_BENCHMARK.md) for the real packed weight loader, opt-in routed module, native AIMDO checkpoint benchmark and optional external full-model reference. Full native Qwen4 generation is not yet supported by this custom node.

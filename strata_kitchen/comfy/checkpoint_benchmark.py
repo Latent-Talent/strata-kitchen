@@ -6,7 +6,7 @@ from time import perf_counter
 import traceback,uuid
 import torch
 
-from ..checkpoint import Checkpoint,pack_layer
+from ..checkpoint import Checkpoint,pack_layer,check_gguf_decode
 from ..routed import grouped_out,check_parity,dense_reference
 from ..q81 import q81_workspace,q81_moe_out,staged_reference,quantize_reference
 from ..ops import load_extension
@@ -56,7 +56,9 @@ def run_checkpoint(output_dir,model_path,layers="auto",iterations=50,repeats=3,i
         library,digest=_library();load_extension(library)
         report["environment"].update(gpu=torch.cuda.get_device_name(device),extension_sha256=digest)
         report["before"]=_memory(torch,device,mm)
+        header_start=perf_counter()
         ckpt=Checkpoint(model_path)
+        report["inventory_seconds"]=perf_counter()-header_start
         report["inventory"]=ckpt.inventory()
         selected=ckpt.select(layers)
         report["selected_layers"]=selected;save()
@@ -68,6 +70,7 @@ def run_checkpoint(output_dir,model_path,layers="auto",iterations=50,repeats=3,i
             spec,cpu,router,digest=pack_layer(ckpt.tensors,index)
             item={"layer":index,"bank_bytes":cpu.nbytes,"sha256":digest,"cpu_pack_s":perf_counter()-start,"cases":[]}
             report["layers"].append(item);save()
+            item["gguf_decode_oracle"]=check_gguf_decode(ckpt.tensors,index,cpu,spec);save()
             class Owner(torch.nn.Module):
                 def __init__(self):
                     super().__init__();self.device=torch.device("cpu")
@@ -76,7 +79,10 @@ def run_checkpoint(output_dir,model_path,layers="auto",iterations=50,repeats=3,i
             model=Owner()
             patcher=mp.CoreModelPatcher(model,device,torch.device("cpu"))
             try:
+                admission_start=perf_counter()
                 mm.load_models_gpu([patcher],memory_required=128*1024**2)
+                torch.cuda.synchronize(device)
+                item["admission_seconds"]=perf_counter()-admission_start
                 k=ckpt.top_k
                 if k>spec.experts:raise ValueError("Invalid model top_k")
                 for t in (1,4,16,64):
@@ -89,8 +95,11 @@ def run_checkpoint(output_dir,model_path,layers="auto",iterations=50,repeats=3,i
                     a,i,w=(v.to(device) for v in (x,ids,scores))
                     plan,mid,parts,out,xq,hq=q81_workspace(spec,t,k,device)
                     # One native bank lease per timed batch; admission excluded from hot kernel timings.
+                    lease_start=perf_counter()
                     with ops.CastBiasWeightContext(model.experts.bank,input=None,dtype=torch.uint8,device=device,bias_dtype=torch.uint8,offloadable=True) as (weight,bias):
                         if bias is not None or weight.device!=device:raise RuntimeError("Invalid native lease")
+                        torch.cuda.synchronize(device)
+                        acquire_ms=(perf_counter()-lease_start)*1000
                         if t==1 and not torch.equal(weight.cpu(),cpu):raise RuntimeError("Native bank bytes changed")
                         def fp(tile):grouped_out(weight,spec,a,i,w,plan,mid,parts,out,tile=tile)
                         def q(tile,sub=0):q81_moe_out(weight,spec,a,i,w,plan,mid,parts,out,xq,hq,tile=tile,group32=True,fused_subwarp=sub)
@@ -121,7 +130,10 @@ def run_checkpoint(output_dir,model_path,layers="auto",iterations=50,repeats=3,i
                     module_error=check_parity(module_out,fp_out)
                     del module_out
                     torch.cuda.synchronize(device);_check_pending(mm,pending)
+                    module_timing=timing(lambda:model.experts(a,i,w),device,min(iterations,20),repeats)
+                    _check_pending(mm,pending)
                     item["cases"].append({"tokens":t,"top_k":k,"active_experts":int(ids.unique().numel()),
+                                          "lease_acquire_ms":acquire_ms,"fp32_module_timing":module_timing,"module_iterations":min(iterations,20),
                                           "module_error":module_error,"timings":times,"errors":errors})
                     save()
                     del a,i,w,plan,mid,parts,out,xq,hq,fp_out
@@ -134,6 +146,7 @@ def run_checkpoint(output_dir,model_path,layers="auto",iterations=50,repeats=3,i
             finally:
                 _unload(mm,patcher,device)
             _check_pending(mm,pending)
+            item["final"]=_snapshot(patcher,device)
             item["status"]="passed";save()
             del model,patcher,cpu,router
         report["after"]=_memory(torch,device,mm)

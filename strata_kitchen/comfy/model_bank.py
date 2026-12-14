@@ -1,6 +1,6 @@
 """Opt-in routed expert module with native cast ownership, no global hooks."""
 import torch
-from ..routed import grouped_out
+from ..routed import grouped_out,workspace
 from ..q81 import q81_workspace,q81_moe_out
 
 class PackedExpertBank(torch.nn.Module):
@@ -40,10 +40,11 @@ class PackedExpertBank(torch.nn.Module):
                 a=x[lo:hi].float().contiguous()
                 ids=topk_idx[lo:hi].to(device=x.device,dtype=torch.int64).contiguous()
                 scores=topk_weight[lo:hi].float().contiguous()
-                plan,mid,parts,out,xq,hq=q81_workspace(spec,hi-lo,k,x.device)
                 if self.mode=="fp32":
+                    plan,mid,parts,out=workspace(spec,hi-lo,k,x.device)
                     grouped_out(weight,spec,a,ids,scores,plan,mid,parts,out,tile=1 if hi-lo==1 else 4)
                 else:
+                    plan,mid,parts,out,xq,hq=q81_workspace(spec,hi-lo,k,x.device)
                     q81_moe_out(weight,spec,a,ids,scores,plan,mid,parts,out,xq,hq,group32=True,
                                 fused_subwarp={"group32":0,"fused8":8,"fused16":16}[self.mode])
                 result[lo:hi].copy_(out)

@@ -47,3 +47,5 @@ Next: native Qwen4 loader mapping dense/PLE/MTP types and a scoped expert
 replacement with same checkpoint weights; no claim of full native generation
 until implemented and verified. Do not benchmark with the 256-expert
 synthetic qualification as a substitute.
+
+The report includes independently decoded sample rows from gguf-py (up to 27 rows per projection), per-layer admission and synchronized cast acquisition time, and complete FP32 module timing including lease and scratch allocations. These are distinct from hot kernel latency. The split filename remains logical when files are symlinks. Fused candidates remain opt-in.

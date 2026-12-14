@@ -49,3 +49,10 @@ def test_split_paths(tmp_path):
     with pytest.raises(FileNotFoundError):split_paths(a)
     b.touch()
     assert split_paths(b)==[a,b]
+
+
+def test_split_symlink_keeps_logical_name(tmp_path):
+    blob=tmp_path/"hash";blob.touch()
+    a=tmp_path/"m-00001-of-00002.gguf";b=tmp_path/"m-00002-of-00002.gguf"
+    a.symlink_to(blob);b.touch()
+    assert split_paths(a)==[a,b]
