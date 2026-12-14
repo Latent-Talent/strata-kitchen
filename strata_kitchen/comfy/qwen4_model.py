@@ -42,6 +42,12 @@ def causal_conv(x,w,history,dilation=1):
         y=y+p[j*dilation:j*dilation+len(x)]*w[:,j]
     return y,p[-hist:].clone() if hist else p[:0].clone()
 
+def causal_mask(positions,keys):
+    # The draft cache may begin at absolute position 1, not 0.
+    # The last visible key always shares the final query position.
+    key_positions=positions[-1]+1-keys+torch.arange(keys,device=positions.device)
+    return key_positions[None,:]<=positions[:,None]
+
 def text_rope(x,positions,nrot,base,factor=1.0):
     """Text IMRoPE: all position axes equal; split-half GGML NEOX pairing."""
     if not 0<nrot<=x.shape[-1] or nrot%2:raise ValueError("Unsupported rotary dimension")
@@ -186,6 +192,7 @@ class Qwen4TextModel(torch.nn.Module):
         if self.h!=2048 or self.hc!=4 or self.ds!=128 or self.hv%self.hk or self.eps<=0 or self.qsa_budget<8:
             raise ValueError("Unsupported Qwen4 geometry")
         self.max_context=min(self.qsa_budget,512,4096//self.k)
+        if self.max_context<8:raise ValueError("Insufficient short-context capacity")
         self.vocab=int(ckpt.tensors["token_embd.weight"].shape[1])
         self.table=PhysicalRows(ckpt.tensors["per_layer_token_embd.weight"])
         self.embedding=PhysicalRows(ckpt.tensors["token_embd.weight"])
@@ -288,7 +295,7 @@ class Qwen4TextModel(torch.nn.Module):
         if len(k)>self.max_context:raise RuntimeError("Context exceeds all-visible QSA envelope")
         if q.shape[1]%k.shape[1]:raise ValueError("Invalid GQA head ratio")
         ratio=q.shape[1]//k.shape[1]
-        mask=torch.arange(len(k),device=x.device)[None,:]<=positions[:,None]
+        mask=causal_mask(positions,len(k))
         y=F.scaled_dot_product_attention(q.transpose(0,1)[None],k.repeat_interleave(ratio,1).transpose(0,1)[None],
                     val.repeat_interleave(ratio,1).transpose(0,1)[None],attn_mask=mask,dropout_p=0.0,
                     scale=self.attn_scale or dim**-0.5)[0].transpose(0,1)
@@ -327,7 +334,7 @@ class Qwen4TextModel(torch.nn.Module):
                 if bias is not None or raw.device!=h.device:raise RuntimeError("Invalid shared output lease")
                 v=SlabView(self.head,raw,self.mode);out=v.linear("output.weight",x);del v,raw
         return out
-    def forward(self,tokens,state,check=lambda:None,all_logits=False):
+    def forward(self,tokens,state,check=lambda:None,all_logits=False,on_layer=None):
         if not state.valid or not tokens or state.position+len(tokens)>self.max_context or any(t<0 or t>=self.vocab for t in tokens):raise ValueError("Invalid request or short-context limit")
         # Invalidate until the whole operation commits; never reuse state on failure.
         state.valid=False
@@ -335,7 +342,10 @@ class Qwen4TextModel(torch.nn.Module):
         h=self.embed(tokens)[:,None,:].expand(-1,self.hc,-1).contiguous()
         pos=torch.arange(state.position,state.position+len(tokens),device=h.device)
         for i,slab in enumerate(self.blocks[:-1]):
-            check();h=self.block(slab,h,state,i,pos,e if i==self.ple_layer else None)
+            check()
+            try:h=self.block(slab,h,state,i,pos,e if i==self.ple_layer else None)
+            except Exception as exc:raise RuntimeError(f"Base layer {i}: {exc}") from exc
+            if on_layer is not None:on_layer(i,h)
         logits=self.logits(h if all_logits else h[-1:])
         state.position+=len(tokens);state.tokens=(state.tokens+list(tokens))[-self.ple_hash.ngram+1:]
         state.valid=True

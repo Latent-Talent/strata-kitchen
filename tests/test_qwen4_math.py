@@ -1,5 +1,5 @@
 import torch
-from strata_kitchen.comfy.qwen4_model import rms,causal_conv,text_rope,align
+from strata_kitchen.comfy.qwen4_model import rms,causal_conv,text_rope,align,causal_mask
 
 def test_causal_conv_chunk():
     x=torch.arange(30,dtype=torch.float32).view(10,3)
@@ -21,3 +21,8 @@ def test_rms_and_alignment():
     x=torch.tensor([[3.,4.]])
     torch.testing.assert_close(rms(x,torch.ones(2),0.),x/(12.5**.5))
     assert align(257)==512 and align(256)==256
+
+def test_causal_mask_absolute_draft_offset():
+    expected=torch.ones(3,3,dtype=torch.bool).tril()
+    assert torch.equal(causal_mask(torch.arange(1,4),3),expected)
+    assert torch.equal(causal_mask(torch.arange(4,6),5),torch.tensor([[True,True,True,True,False],[True,True,True,True,True]]))

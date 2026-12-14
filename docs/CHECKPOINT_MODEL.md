@@ -59,3 +59,5 @@ or multi-token verification/rollback. No quality claim until matching
 an independent Qwen4 reference at the same tokens and state.
 New profile uses already-built extension; Python-only change.
 Hardware and full-model correctness not yet verified in authoring environment.
+
+Cold forward records native residency and hidden RMS at the first and every tenth layer; cold timing includes these diagnostics. Draft attention masks use the cache's actual absolute start position (draft starts at position one). The model profile uses a fixed bounded sequence workload rather than the iterations setting, and caps prefill repeats at two. Test helper covers absolute-offset causal mask.

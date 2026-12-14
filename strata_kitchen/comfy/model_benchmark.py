@@ -87,14 +87,23 @@ def run_model(output_dir,model_path,iterations=50,repeats=3,include_fused=False,
         stage("cold_forward")
         model.mode="fp32"
         state=RequestState()
-        (logits,hidden),secs=measure(lambda:model(tokens,state,check,all_logits=True))
+        report["cold_layers"]=[]
+        def on_layer(i,h):
+            if i==0 or (i+1)%10==0 or i==model.n-1:
+                synchronize()
+                finite(h)
+                m=_snapshot(patcher,device)
+                report["cold_layers"].append({"layer":i,**m,"hidden_rms":h.square().mean().sqrt().item()})
+                log.warning("Strata cold forward layer %s/%s: %.2f GiB resident, %.2f GiB free",i+1,model.n,m["native_loaded_bytes"]/GIB,m["driver_free_bytes"]/GIB)
+                save()
+        (logits,hidden),secs=measure(lambda:model(tokens,state,check,all_logits=True,on_layer=on_layer))
         finite(logits);finite(hidden)
         cold_logits=logits.cpu();cold_hidden=hidden.cpu()
         report["cold_forward"]={"seconds":secs,"tokens":len(tokens),"last_top_ids":logits[-1].topk(8).indices.cpu().tolist(),
                                "last_top_values":logits[-1].topk(8).values.cpu().tolist(),"native":_snapshot(patcher,device)}
         _check_pending(mm,pending);save()
         log.warning("Strata connected base forward: %.3f s, %.2f GiB native",secs,report["cold_forward"]["native"]["native_loaded_bytes"]/GIB)
-        del state,logits,hidden;done()
+        del state,logits,hidden,on_layer;done()
         stage("chunk_parity")
         state=RequestState()
         chunks=[];hchunks=[]
@@ -112,6 +121,7 @@ def run_model(output_dir,model_path,iterations=50,repeats=3,include_fused=False,
         # Real forward benchmark at short context, last logits only. Same
         # prompt IDs in both modes; no QSA pruning needed at these lengths.
         modes=["fp32"]+(["fast"] if include_fused else [])
+        report["effective_workload"]={"prefill_repeats":min(repeats,2),"decode_steps_cap":16,"mtp_steps_cap":8,"iterations_setting_used":False}
         for mode in modes:
             model.mode=mode
             for count in (16,64,128):
@@ -143,7 +153,8 @@ def run_model(output_dir,model_path,iterations=50,repeats=3,include_fused=False,
         target=RequestState();draft=RequestState(position=1)
         (y,h),_=measure(lambda:model(tokens,target,check,all_logits=True))
         # Pair preceding target hidden at position p with actual token p+1.
-        model.draft(tokens[1:],h[:-1],draft,check)
+        seed_logits,seed_hidden=model.draft(tokens[1:],h[:-1],draft,check)
+        finite(seed_logits);finite(seed_hidden);del seed_logits,seed_hidden
         prev=h[-1:].contiguous()
         records=[]
         for j in range(min(8,model.max_context-len(tokens))):
