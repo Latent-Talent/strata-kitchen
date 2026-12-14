@@ -169,7 +169,7 @@ def run_optimization(model,tokenizer,stops,prompt,max_new,run_suite,repeats,incl
         ranked.append({"policy":name,"all_exact":exact,"runs":len(runs),"median_decode_tps":statistics.median(rates) if rates else None})
     ranked.sort(key=lambda a:(not a["all_exact"],-(a["median_decode_tps"] or 0)))
     summary["policy_ranking"]=ranked
-    chosen=next((a["policy"] for a in ranked if a["all_exact"]), "control")
+    chosen=next((a["policy"] for a in ranked if a["all_exact"] and not a["policy"].startswith("fast")), "control")
     summary["selected_target"]=chosen;policy(model,chosen)
     def prefix_candidate():
         prefix=primary[:min(8,len(primary)-4)];win=primary[len(prefix):len(prefix)+4]
@@ -186,6 +186,10 @@ def run_optimization(model,tokenizer,stops,prompt,max_new,run_suite,repeats,incl
             res.append({"keep":keep,"logits":p,"hidden":q})
         return res
     prefix_ok=case("selected_target_forced_prefix",prefix_candidate) is not None
+    if not prefix_ok and chosen!="control":
+        summary["target_rejected_for_prefix"]=chosen
+        chosen="control";summary["selected_target"]=chosen;policy(model,chosen)
+        prefix_ok=case("control_forced_prefix_fallback",prefix_candidate) is not None
     strategies=[(2,None),(4,None),(8,None),("adaptive",None)]
     if include_fast:strategies.extend([(2,"fast"),(4,"fast"),("adaptive","fast")])
     for idx,(text,rendered,ids) in enumerate(prompts):

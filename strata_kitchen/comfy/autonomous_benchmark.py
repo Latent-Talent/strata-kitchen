@@ -108,7 +108,7 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
     else:
         start=perf_counter()
         cap=min(prefill_chunk,model.max_batch)
-        for lo in range(0,len(ids)-1,cap):draft_call(ids[1+lo:1+lo+cap],h[lo:lo+cap],draft,check)
+        for lo in range(0,len(ids)-1,cap):draft_call(ids[1+lo:1+lo+cap],h[:-1][lo:lo+cap],draft,check)
         sync(model)
         result["draft_seed_seconds"]=perf_counter()-start
         token=first;prev=h[-1:].contiguous();pending_tokens=[];pending_hidden=[]
