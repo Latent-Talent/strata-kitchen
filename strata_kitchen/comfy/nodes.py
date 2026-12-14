@@ -71,11 +71,39 @@ class StrataKitchenQualification:
         return {"ui": {"text": [summary]}, "result": (str(path), status)}
 
 
+class StrataKitchenCheckpointBenchmark:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required":{
+            "model_path":("STRING",{"default":"~/ComfyUI/models/LLM/Qwen4-Unbound/IQ4_XS/Qwen4-35B-A3B-Unbound-IQ4_XS-00001-of-00002.gguf"}),
+            "layers":("STRING",{"default":"auto"}),
+            "iterations":("INT",{"default":50,"min":1,"max":200}),
+            "repeats":("INT",{"default":3,"min":1,"max":5}),
+            "include_fused":("BOOLEAN",{"default":False}),
+        }}
+    RETURN_TYPES=("STRING","STRING")
+    RETURN_NAMES=("report_path","status")
+    FUNCTION="execute"
+    CATEGORY="Strata Kitchen/Diagnostics"
+    OUTPUT_NODE=True
+    DESCRIPTION="Benchmark actual GGUF expert weights and router under native AIMDO. Artificial hidden states; not full LLM generation."
+    @classmethod
+    def IS_CHANGED(cls,**kwargs):
+        return float("nan")
+    def execute(self,model_path,layers,iterations,repeats,include_fused):
+        import folder_paths
+        from .checkpoint_benchmark import run_checkpoint
+        path,report=run_checkpoint(folder_paths.get_output_directory(),model_path,layers,iterations,repeats,include_fused)
+        return {"ui":{"text":[f"{report['status'].upper()} — upload {path}"]},"result":(str(path),report["status"])}
+
+
 NODE_CLASS_MAPPINGS = {
+    "StrataKitchenCheckpointBenchmark": StrataKitchenCheckpointBenchmark,
     "StrataKitchenMemoryProbe": StrataKitchenMemoryProbe,
     "StrataKitchenQualification": StrataKitchenQualification,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "StrataKitchenCheckpointBenchmark": "Strata Kitchen — Checkpoint Benchmark",
     "StrataKitchenMemoryProbe": "Strata Kitchen — Native Memory Probe",
     "StrataKitchenQualification": "Strata Kitchen — Test & Benchmark",
 }
