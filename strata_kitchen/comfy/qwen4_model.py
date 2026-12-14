@@ -49,13 +49,18 @@ def causal_mask(positions,keys):
     key_positions=positions[-1]+1-keys+torch.arange(keys,device=positions.device)
     return key_positions[None,:]<=positions[:,None]
 
-def text_rope(x,positions,nrot,base,factor=1.0):
+def rope_factors(positions,nrot,base,factor=1.0):
+    """One set of position-dependent factors for all attention layers."""
+    if nrot<=0 or nrot%2:raise ValueError("Unsupported rotary dimension")
+    freq=base**(-torch.arange(0,nrot,2,device=positions.device,dtype=torch.float32)/nrot)
+    phase=positions.float()[:,None,None]*freq[None,None,:]/factor
+    return phase.cos(),phase.sin()
+
+def text_rope(x,positions,nrot,base,factor=1.0,factors=None):
     """Text IMRoPE: all position axes equal; split-half GGML NEOX pairing."""
     if not 0<nrot<=x.shape[-1] or nrot%2:raise ValueError("Unsupported rotary dimension")
-    freq=base**(-torch.arange(0,nrot,2,device=x.device,dtype=torch.float32)/nrot)
-    phase=positions.float()[:,None,None]*freq[None,None,:]/factor
     a,b=x[...,:nrot//2],x[...,nrot//2:nrot]
-    c,s=phase.cos(),phase.sin()
+    c,s=rope_factors(positions,nrot,base,factor) if factors is None else factors
     return torch.cat((a*c-b*s,b*c+a*s,x[...,nrot:]),dim=-1)
 
 @dataclass(frozen=True)
@@ -123,9 +128,24 @@ class LayerSlab(torch.nn.Module):
 
 class SlabView:
     """Request-local view of the current native lease; never store on model."""
-    def __init__(self,slab,raw,mode,dense_tile=1):
+    def __init__(self,slab,raw,mode,dense_tile=1,reuse_q81=False):
         self.slab,self.raw,self.mode=slab,raw.reshape(-1),mode
         self.dense_tile=dense_tile
+        self.reuse_q81=reuse_q81
+        self._q81_source=None
+        self._q81_codes=None
+
+    def activation_codes(self,x,a):
+        # Only identical, unmodified FP32 activation objects inside this lease.
+        # Strong reference prevents allocator address reuse; never retain weights.
+        if self.reuse_q81 and self._q81_source is x:
+            return self._q81_codes
+        q=torch.empty(len(a),a.shape[1]//32*36,dtype=torch.uint8,device=a.device)
+        q81_out(a,q)
+        if self.reuse_q81:
+            self._q81_source=x
+            self._q81_codes=q
+        return q
     def plain(self,name):
         e=self.slab.entries[name]
         if e.fmt not in ("F32","BF16"):raise ValueError("Expected plain tensor "+name)
@@ -142,8 +162,7 @@ class SlabView:
         # multi-token matrices; avoid extra quant launch on small decode mats.
         q=None
         if self.mode=="all_q81" or (self.mode in ("fast","group32","fused8","fused16") and (e.shape[1]>=65536 or (len(a)>=4 and e.size>=8*MIB))):
-            q=torch.empty(len(a),e.shape[0]//32*36,dtype=torch.uint8,device=a.device)
-            q81_out(a,q)
+            q=self.activation_codes(x,a)
         if self.dense_tile>1 and len(a)>1:
             torch.ops.strata_kitchen.dense32_out(raw,a,out,q,("Q8_0","Q4_0","IQ4_NL").index(e.fmt),self.dense_tile)
         else:dense_out(raw,a,out,e.fmt,q)
@@ -184,6 +203,7 @@ class Qwen4TextModel(torch.nn.Module):
         self.dense_tile=1
         self.fused_gdn=False
         self.attention_mode="repeat"
+        self.runtime_optimized=False
         self.profile_callback=None
         if ckpt.architecture!="qwen4exp" or ckpt.nextn_predict_layers!=1:raise ValueError("Expected qwen4exp with one MTP block")
         reader=ckpt.readers[0];prefix=ckpt.architecture+"."
@@ -356,15 +376,15 @@ class Qwen4TextModel(torch.nn.Module):
             out=finished
         else:out=rms(out,v.plain("ssm_norm.weight"),self.eps)*z.sigmoid()
         return v.linear("ssm_out.weight",out.flatten(1))
-    def attention(self,v,x,state,i,positions):
+    def attention(self,v,x,state,i,positions,rope=None):
         t=len(x)
         dim=v.plain("attn_q_norm.weight").numel()
         q=v.linear("attn_q.weight",x).reshape(t,-1,2,dim)
         q,gate=q[:,:,0,:],q[:,:,1,:]
         k=v.linear("attn_k.weight",x).reshape(t,-1,dim)
         val=v.linear("attn_v.weight",x).reshape_as(k)
-        q=text_rope(rms(q,v.plain("attn_q_norm.weight"),self.eps),positions,self.nrot,self.rope_base,self.rope_factor)
-        k=text_rope(rms(k,v.plain("attn_k_norm.weight"),self.eps),positions,self.nrot,self.rope_base,self.rope_factor)
+        q=text_rope(rms(q,v.plain("attn_q_norm.weight"),self.eps),positions,self.nrot,self.rope_base,self.rope_factor,rope)
+        k=text_rope(rms(k,v.plain("attn_k_norm.weight"),self.eps),positions,self.nrot,self.rope_base,self.rope_factor,rope)
         if i in state.kv:
             oldk,oldv=state.kv[i];k=torch.cat((oldk,k),0);val=torch.cat((oldv,val),0)
         state.kv[i]=(k,val)
@@ -391,25 +411,30 @@ class Qwen4TextModel(torch.nn.Module):
     def _mark(self,label):
         if self.profile_callback is not None:self.profile_callback(label)
 
-    def block(self,slab,h,state,i,positions,ple=None):
+    def _block_view(self,v,h,state,i,positions,ple=None,rope=None):
+        """Execute with an already acquired native slab; no lease escapes."""
+        if ple is not None:
+            h=self.ple(v,h,ple,state,i)
+            self._mark("ple_done")
+        x,inj=self.mix(v,h,"hc_attn")
+        self._mark("hc_attn_done")
+        y=self.recurrent(v,x,state,i) if "attn_qkv_gate.weight" in v.slab.entries else self.attention(v,x,state,i,positions,rope)
+        h=self.combine(h,y,inj)
+        self._mark("attention_done")
+        x,inj=self.mix(v,h,"hc_ffn")
+        self._mark("hc_ffn_done")
+        h=self.combine(h,self.ffn(v,x),inj)
+        self._mark("ffn_done")
+        return h
+
+    def block(self,slab,h,state,i,positions,ple=None,rope=None):
         import comfy.ops as ops
         self._mark("lease_begin")
         with ops.CastBiasWeightContext(slab.bank,input=None,dtype=torch.uint8,device=h.device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
             if bias is not None or raw.device!=h.device:raise RuntimeError("Invalid layer slab lease")
             self._mark("lease_acquired")
-            v=SlabView(slab,raw,self.mode,self.dense_tile)
-            if ple is not None:
-                h=self.ple(v,h,ple,state,i)
-                self._mark("ple_done")
-            x,inj=self.mix(v,h,"hc_attn")
-            self._mark("hc_attn_done")
-            y=self.recurrent(v,x,state,i) if "attn_qkv_gate.weight" in slab.entries else self.attention(v,x,state,i,positions)
-            h=self.combine(h,y,inj)
-            self._mark("attention_done")
-            x,inj=self.mix(v,h,"hc_ffn")
-            self._mark("hc_ffn_done")
-            h=self.combine(h,self.ffn(v,x),inj)
-            self._mark("ffn_done")
+            v=SlabView(slab,raw,self.mode,self.dense_tile,self.runtime_optimized)
+            h=self._block_view(v,h,state,i,positions,ple,rope)
             del v,raw
         self._mark("lease_released")
         return h
@@ -436,9 +461,10 @@ class Qwen4TextModel(torch.nn.Module):
         h=self.embed(tokens)[:,None,:].expand(-1,self.hc,-1).contiguous()
         self._mark("embedding_done")
         pos=torch.arange(state.position,state.position+len(tokens),device=h.device)
+        rope=rope_factors(pos,self.nrot,self.rope_base,self.rope_factor) if self.runtime_optimized else None
         for i,slab in enumerate(self.blocks[:-1]):
             check()
-            try:h=self.block(slab,h,state,i,pos,e if i==self.ple_layer else None)
+            try:h=self.block(slab,h,state,i,pos,e if i==self.ple_layer else None,rope)
             except Exception as exc:raise RuntimeError(f"Base layer {i}: {exc}") from exc
             if on_layer is not None:on_layer(i,h)
         self._mark("head_begin")
@@ -447,20 +473,41 @@ class Qwen4TextModel(torch.nn.Module):
         state.position+=len(tokens);state.tokens=(state.tokens+list(tokens))[-self.ple_hash.ngram+1:]
         state.valid=True
         return logits,h
-    def draft(self,tokens,previous_hidden,state,check=lambda:None,all_logits=False):
+    def seed_draft(self,tokens,previous_hidden,state,check=lambda:None):
+        """Populate the draft cache without projecting unused vocabulary logits."""
+        self.draft(tokens,previous_hidden,state,check,seed_only=self.runtime_optimized)
+
+    def draft(self,tokens,previous_hidden,state,check=lambda:None,all_logits=False,seed_only=False):
         import comfy.ops as ops
-        if not state.valid or not tokens or state.position+len(tokens)>self.max_context or previous_hidden.shape!=(len(tokens),self.hc,self.h):raise ValueError("Invalid MTP request")
+        if not state.valid or not tokens or len(tokens)>self.max_batch or state.position+len(tokens)>self.max_context or previous_hidden.shape!=(len(tokens),self.hc,self.h):raise ValueError("Invalid MTP request")
+        if seed_only and all_logits:raise ValueError("Seed-only draft cannot return logits")
         state.valid=False
         slab=self.blocks[-1];e=self.embed(tokens)
         pos=torch.arange(state.position,state.position+len(tokens),device=e.device)
+        rope=rope_factors(pos,self.nrot,self.rope_base,self.rope_factor) if self.runtime_optimized else None
         with ops.CastBiasWeightContext(slab.bank,input=None,dtype=torch.uint8,device=e.device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
             if bias is not None or raw.device!=e.device:raise RuntimeError("Invalid MTP input lease")
-            v=SlabView(slab,raw,self.mode,self.dense_tile)
+            v=SlabView(slab,raw,self.mode,self.dense_tile,self.runtime_optimized)
             hn=rms(previous_hidden.flatten(1),v.plain("nextn.hnorm.weight"),self.eps).reshape_as(previous_hidden)
             en=rms(e,v.plain("nextn.enorm.weight"),self.eps)[:,None,:].expand_as(hn)
             h=v.linear("nextn.eh_proj.weight",torch.cat((en,hn),dim=-1))
+            if self.runtime_optimized:
+                check()
+                h=self._block_view(v,h,state,self.n,pos,rope=rope)
+                if not seed_only:
+                    x,_=self.mix(v,h if all_logits else h[-1:],"nextn.hc_head",output=True)
             del v,raw
-        check();h=self.block(slab,h,state,self.n,pos)
-        out=self.logits(h if all_logits else h[-1:],mtp=True)
+        if not self.runtime_optimized:
+            check();h=self.block(slab,h,state,self.n,pos)
+            out=None if seed_only else self.logits(h if all_logits else h[-1:],mtp=True)
+        elif seed_only:
+            out=None
+        else:
+            # Never overlap draft and output weight leases. x owns its storage.
+            with ops.CastBiasWeightContext(self.head.bank,input=None,dtype=torch.uint8,device=e.device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
+                if bias is not None or raw.device!=e.device:raise RuntimeError("Invalid shared output lease")
+                v=SlabView(self.head,raw,self.mode,self.dense_tile,True)
+                out=v.linear("output.weight",x)
+                del v,raw
         state.position+=len(tokens);state.valid=True
         return out,h

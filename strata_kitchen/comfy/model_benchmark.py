@@ -132,7 +132,7 @@ def run_model(output_dir,model_path,iterations=50,repeats=3,include_fused=False,
             stage("prompt_responses")
             if "profile" in prompt_options:
                 from .autonomous_benchmark import run_autonomous
-                if prompt_options.get("profile")=="optimization":
+                if prompt_options.get("profile") in ("optimization","parity"):
                     from .optimization_benchmark import run_optimization as run_autonomous
                 def guard():
                     _check_pending(mm,pending)

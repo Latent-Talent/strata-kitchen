@@ -33,7 +33,7 @@ class QualificationFailure(Exception):pass
 
 def configure(model,name):
     model.mode,model.gdn_mode,model.attention_mode=POLICIES[name]
-    model.dense_tile=1;model.fused_gdn=False
+    model.dense_tile=1;model.fused_gdn=False;model.runtime_optimized=False
 
 def sync(model):
     if model.compute_device.type=="cuda":torch.cuda.synchronize(model.compute_device)
@@ -49,7 +49,7 @@ def begin_trace(state):
     state.trace={"delta":{},"conv":{},"ple_conv":{}}
     return state.position,list(state.tokens)
 
-def commit_prefix(state,start,window,keep,history_size):
+def commit_prefix(state,start,window,keep,history_size,reuse_kv=False):
     position,tokens=start;n=len(window)
     if not 1<=keep<=n or state.position!=position+n or state.trace is None:
         raise QualificationFailure("Invalid prefix commit geometry")
@@ -64,7 +64,9 @@ def commit_prefix(state,start,window,keep,history_size):
             for i,(p,hist) in trace[kind].items():dst[i]=p[keep:keep+hist].clone()
         rejected=n-keep
         for i,(k,v) in state.kv.items():
-            state.kv[i]=(k[:-rejected].contiguous().clone(),v[:-rejected].contiguous().clone())
+            # KV is replace-only: subsequent append uses torch.cat, never
+            # writes into old storage. A bounded prefix view is safe here.
+            state.kv[i]=(k[:-rejected],v[:-rejected]) if reuse_kv else (k[:-rejected].contiguous().clone(),v[:-rejected].contiguous().clone())
     state.position=position+keep
     state.tokens=(tokens+list(window[:keep]))[-history_size:]
     state.trace=None
@@ -98,9 +100,13 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
     ttft=perf_counter()-begin
     result={"rounds":[],"draft_tried":0,"draft_accepted":0,"target_calls":0,"target_token_rows":0,"draft_seed_seconds":0.0}
     target_mode=model.mode
-    def draft_call(*args):
+    optimized=getattr(model,"runtime_optimized",False)
+    def draft_call(*args,seed=False):
         model.mode=draft_mode or target_mode
-        try:return model.draft(*args)
+        try:
+            if seed and optimized and hasattr(model,"seed_draft"):
+                return model.seed_draft(*args)
+            return model.draft(*args)
         finally:model.mode=target_mode
     generated=[];stop=None
     if first in stops:stop=first
@@ -108,7 +114,7 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
     else:
         start=perf_counter()
         cap=min(prefill_chunk,model.max_batch)
-        for lo in range(0,len(ids)-1,cap):draft_call(ids[1+lo:1+lo+cap],h[:-1][lo:lo+cap],draft,check)
+        for lo in range(0,len(ids)-1,cap):draft_call(ids[1+lo:1+lo+cap],h[:-1][lo:lo+cap],draft,check,seed=True)
         sync(model)
         result["draft_seed_seconds"]=perf_counter()-start
         token=first;prev=h[-1:].contiguous();pending_tokens=[];pending_hidden=[]
@@ -124,10 +130,13 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
             dy,dh=draft_call(dt,dh,draft,check)
             # Only the guaranteed row + refreshed accepted rows are kept
             # in drafter. Chain extra predictions on a throwaway state.
-            proposed=pick(dy);chain=fork_state(draft);chain_hidden=dh[-1:].contiguous()
+            proposed=pick(dy)
             proposals=[]
             requested=adaptive_depth(result["rounds"]) if depth=="adaptive" else depth
             n=min(requested,max_new-len(generated),model.max_context-target.position-1)
+            # K=1 (or immediate EOS) does not use a speculative chain at all.
+            chain=fork_state(draft) if not optimized or (n>1 and proposed not in stops) else None
+            chain_hidden=dh[-1:].contiguous() if chain is not None else None
             for j in range(n):
                 proposals.append(proposed)
                 if proposed in stops or j+1==n:break
@@ -148,7 +157,7 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
                 result["draft_accepted"]+=1;keep+=1
                 if p in stops:break
             if commit=="prefix":
-                commit_prefix(target,saved,window,keep,model.ple_hash.ngram-1)
+                commit_prefix(target,saved,window,keep,model.ple_hash.ngram-1,reuse_kv=optimized)
                 next_token=argmax[keep-1]
             elif keep<len(window):
                 target=saved

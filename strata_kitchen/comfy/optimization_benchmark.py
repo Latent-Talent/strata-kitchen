@@ -15,11 +15,14 @@ POLICIES={"control":("fp32_window",1,False),"tile2":("fp32_window",2,False),
           "tile4":("fp32_window",4,False),"tile8":("fp32_window",8,False),
           "fused_gdn":("fp32_window",1,True),"tile4_fused":("fp32_window",4,True),
           "tile8_fused":("fp32_window",8,True),"fast_control":("fast_window",1,False),
-          "fast_tile4_fused":("fast_window",4,True)}
+          "fast_tile4_fused":("fast_window",4,True),
+          "runtime":("fp32_window",1,False),"runtime_tile4_fused":("fp32_window",4,True),
+          "fast_runtime":("fast_window",1,False),"fast_runtime_tile4_fused":("fast_window",4,True)}
 
 def policy(model,name):
     mode,tile,fused=POLICIES[name]
     configure(model,mode);model.dense_tile=tile;model.fused_gdn=fused
+    model.runtime_optimized="runtime" in name
 
 def timing(fn,device,n=20):
     fn();torch.cuda.synchronize(device)
@@ -130,20 +133,26 @@ def run_optimization(model,tokenizer,stops,prompt,max_new,run_suite,repeats,incl
         if len(ids)+max_new>model.max_context:raise ValueError("Prompt exceeds bounded context")
         prompts.append((text,rendered,ids))
     primary=prompts[0][2]
-    dense_ok=case("dense_tiles_actual_weights",lambda:dense_gate(model,check)) is not None
-    gdn_ok=case("fused_gdn_prepare_finish",lambda:fused_gate(model,check)) is not None
-    candidates=[name for name,(_,tile,fused) in POLICIES.items()
-        if (tile==1 or dense_ok) and (not fused or gdn_ok) and (include_fast or not name.startswith("fast"))]
+    # The parity profile focuses on new full-runtime changes; the older
+    # optimization profile still independently measures dense/GDN kernels.
+    if profile=="parity":
+        candidates=["control","runtime","tile4_fused","runtime_tile4_fused"]
+        if include_fast:candidates+=["fast_control","fast_runtime","fast_tile4_fused","fast_runtime_tile4_fused"]
+    else:
+        dense_ok=case("dense_tiles_actual_weights",lambda:dense_gate(model,check)) is not None
+        gdn_ok=case("fused_gdn_prepare_finish",lambda:fused_gate(model,check)) is not None
+        candidates=[name for name,(_,tile,fused) in POLICIES.items()
+            if (tile==1 or dense_ok) and (not fused or gdn_ok) and (include_fast or not name.startswith("fast"))]
     summary["screened_policies"]=candidates
     body=tokenizer.encode("The sky appears blue because air molecules scatter short wavelengths of sunlight. ",add_special_tokens=False)
     invalid=set()
-    for n in (64,256,512,1024,2048):
+    for n in ((64,256,1024) if profile=="parity" else (64,256,512,1024,2048)):
         if n>model.max_context or not body:continue
         ids=(body*((n+len(body)-1)//len(body)))[:n]
         policy(model,"control")
         ref,_=prefill_case(model,ids,min(256,model.max_batch),check)
         for name in candidates:
-            if n>512 and name not in ("control","tile4_fused","tile8_fused","fast_tile4_fused"):continue
+            if n>512 and profile!="parity" and name not in ("control","tile4_fused","tile8_fused","fast_tile4_fused"):continue
             policy(model,name)
             for chunk in ((128,256,512) if n>=512 else (min(n,model.max_batch),)):
                 if chunk>model.max_batch or chunk>n:continue
@@ -171,6 +180,7 @@ def run_optimization(model,tokenizer,stops,prompt,max_new,run_suite,repeats,incl
     summary["policy_ranking"]=ranked
     chosen=next((a["policy"] for a in ranked if a["all_exact"] and not a["policy"].startswith("fast")), "control")
     summary["selected_target"]=chosen;policy(model,chosen)
+    summary["runtime_optimized"]=model.runtime_optimized
     def prefix_candidate():
         prefix=primary[:min(8,len(primary)-4)];win=primary[len(prefix):len(prefix)+4]
         if len(prefix)<2 or len(win)!=4:raise ValueError("Prompt too short for prefix test")
@@ -178,7 +188,7 @@ def run_optimization(model,tokenizer,stops,prompt,max_new,run_suite,repeats,incl
         for keep in (1,2,3,4):
             a=fork_state(initial);b=fork_state(initial)
             start=begin_trace(a);model(win,a,check,all_logits=True)
-            commit_prefix(a,start,win,keep,model.ple_hash.ngram-1)
+            commit_prefix(a,start,win,keep,model.ple_hash.ngram-1,reuse_kv=model.runtime_optimized)
             model(win[:keep],b,check)
             ya,ha=model([primary[-1]],a,check);yb,hb=model([primary[-1]],b,check)
             p=parity(ya,yb);q=parity(ha.flatten(1),hb.flatten(1))
@@ -189,8 +199,9 @@ def run_optimization(model,tokenizer,stops,prompt,max_new,run_suite,repeats,incl
     if not prefix_ok and chosen!="control":
         summary["target_rejected_for_prefix"]=chosen
         chosen="control";summary["selected_target"]=chosen;policy(model,chosen)
+        summary["runtime_optimized"]=False
         prefix_ok=case("control_forced_prefix_fallback",prefix_candidate) is not None
-    strategies=[(2,None),(4,None),(8,None),("adaptive",None)]
+    strategies=[(1,None),(2,None),(4,None),(8,None),("adaptive",None)]
     if include_fast:strategies.extend([(2,"fast"),(4,"fast"),("adaptive","fast")])
     for idx,(text,rendered,ids) in enumerate(prompts):
         policy(model,chosen);item={"prompt":text,"rendered_prompt":rendered,"prompt_ids":ids,"prompt_tokens":len(ids),"runs":[]}
