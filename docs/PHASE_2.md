@@ -41,3 +41,7 @@ All six initial headless stages passed on the installed ComfyUI with AIMDO enabl
 ## One-run workflow qualification
 
 See [Test & Benchmark node](QUALIFICATION_NODE.md). It consolidates standalone CPU/CUDA tests, both standalone allocator benchmarks, and live native integration checks into one output JSON file. No separate upload of individual reports is needed.
+
+## Live workflow hardware qualification update
+
+The installed Test & Benchmark node passed all 11 stages on RTX 4090 with ComfyUI 9d1abc0, Kitchen 0.2.43 and AIMDO 0.6.2. Both standalone allocators passed; the live native tests ran with cudaMallocAsync. See [live qualification results](qualification/RTX4090-PHASE2-LIVE.md). Proceed to packed formats; preserve production gates.
