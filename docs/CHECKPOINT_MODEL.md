@@ -1,0 +1,61 @@
+# First connected native Qwen4 text-model benchmark
+
+The components report checkpoint-components-20261214T073114Z-52d0b775.json
+at 8201887667dadbb8c8ff78d41dd5ee7c907b6230 passed all five stages in
+40.00 s. 7 dense matrices x 3 batch sizes, 4 MTP modes x 4 batch sizes.
+10.73 GiB PLE table copy 6.63 s. RAM lookup median gather 0.027/0.028/
+0.092/0.880 ms for 1/16/128/512 tokens; zero page faults, vs 16/221/869/
+647 major faults in first mapped accesses. Single-token complete RAM
+lookup/decode/transfer median 0.261 ms. Actual vocabulary output module
+FP32 vs Q8_1 911.67/657.46 us (T1), 3488.12/2459.83 (T4),
+14201.93/9307.74 (T16). Q4_0 MTP expert fastest T1 fused8 78.67 us;
+T64 group32 602.75 vs FP32 1180.59 us. All owned native weights reclaimed;
+no live allocated Torch bytes/models/leases, 78 MiB driver difference.
+
+New profile model (default): actual checkpoint token embedding, 40 base
+blocks, output HC head and vocabulary logits, plus appended MTP block.
+One contiguous byte slab per block under one native dynamic model patcher.
+All original packed weights, including plain BF16/F32 matrices, are kept
+in the slab with 256-byte offsets; packed expert layout stays unchanged.
+One scoped lease per block (no nested casts; MTP re-acquires its input
+and head mixer separately), no independent allocator. CPU owns the PLE
+and token embedding tables; preflight requires model + tables + 8 GiB RAM
+and aligned slab estimate + 2 GiB VRAM headroom. Actual resident bytes
+measured, full residency required at final stage. Full model cleanup.
+
+Reference math from llama.cpp src/models/qwen4exp.cpp blob
+1c21d3060a0c4dd885cd2e28d24b4eecd9490f57 (HC 363+, model 465+,
+MTP 574+, QKVZ 690+, attention 1138+, GDN 1216+, FFN 1348+, PLE
+1563+). Strata pinned 68d642db54d4e41054f74ff09d9d173dbcaa446d:
+q4lite/q4_hc.cu blob d5b3148d84e4ee0f718e2830d60e9ef9c6656707,
+q4_gdn.cu 4ada66701d499cc9dc3e277749732a9d28867724,
+q4_attn.cu 281c9265c773e0dde325303557a4c993b9125285;
+gdn_pairing.hpp default tiled GGUF ordering; use already-qualified
+gdn_step_out. GGUF folded HC gamma, sigmoid gates, PLE grouped norm
+and dilated causal convolution, QKV+Z split, recurrent GDN state,
+gated attention, router-normalized shared+routed FFN. Text-only
+split-half IMRoPE; reject non-none/nonlinear scaling. For sequence length
+<= indexer_top_k, all visible complete pools fit the selection budget
+and tail is retained, so dense causal GQA is used exactly in that domain.
+Cap at 512 and routed capacity. No long-context sparse selection,
+KV quantization, multimodal positions, PK/LoRA, tokenizer/chat-template
+support, production state integration or graph capture yet. Explicit
+request state invalidated on failure.
+
+Seven stages: inventory/assemble/cold forward/chunk parity/prefill &
+greedy decode/MTP teacher-forced/cleanup. Short prompt from exact
+GGUF vocabulary pieces where available, else documented fixed token IDs.
+FP32 refers to activation arithmetic, not unquantized weights.
+Chunk parity checks identical prompt and state semantics with 0.5%
+normalized error limit and matching argmax, not an external engine
+oracle. Test prefill 16/64/128 tokens when within bound, max two repeats;
+16 greedy autoregressive steps per mode. include_fused enables the
+fast candidate with previously qualified group32/fused8/fused16 and
+selective Q8_1 dense. Report actual token pieces and timings, not
+estimated throughput. MTP conditions on previous target wide hidden
+and next actual token, compares next greedy predictions, with separate
+draft KV. This is teacher-forced acceptance, NOT speculative acceleration
+or multi-token verification/rollback. No quality claim until matching
+an independent Qwen4 reference at the same tokens and state.
+New profile uses already-built extension; Python-only change.
+Hardware and full-model correctness not yet verified in authoring environment.

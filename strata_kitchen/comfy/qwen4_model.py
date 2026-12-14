@@ -1,0 +1,359 @@
+"""Bounded text-only Qwen4exp GGUF forward. Explicit native owner.
+
+Reference math: llama.cpp qwen4exp.cpp blob 1c21d3060a0c4dd885cd2e28d24b4eecd9490f57.
+Strata q4lite HC/GDN/attention conventions, native Torch-owned state.
+Only short contexts for which QSA keeps all complete visible pools and tail.
+No long-context QSA approximation, image inputs, LoRA, or persistent graphs.
+"""
+from dataclasses import dataclass,field
+from math import sqrt
+from time import perf_counter
+import logging
+import numpy as np
+import torch
+import torch.nn.functional as F
+from ..checkpoint import metadata,spec_for,raw_rows
+from ..checkpoint_rows import PhysicalRows,decode_rows,ROW_BYTES
+from ..ple import PLEHash
+from ..dense32 import dense_out
+from ..routed import grouped_out,workspace
+from ..q81 import q81_out,q81_workspace,q81_moe_out
+from ..gdn import gdn_step_out
+
+log=logging.getLogger(__name__)
+GIB=1024**3
+MIB=1024**2
+ALIGN=256
+
+def align(n,a=ALIGN):return (n+a-1)//a*a
+
+def rms(x,w,eps):
+    return x*torch.rsqrt(x.square().mean(-1,keepdim=True)+eps)*w
+
+def causal_conv(x,w,history,dilation=1):
+    """x [T,C], weight [C,K], history [(K-1)*dilation,C]."""
+    k=w.shape[-1]
+    hist=(k-1)*dilation
+    if history is None:history=x.new_zeros(hist,x.shape[-1])
+    if history.shape!=(hist,x.shape[-1]):raise ValueError("Bad convolution history")
+    p=torch.cat((history,x),dim=0)
+    y=torch.zeros_like(x)
+    for j in range(k):
+        y=y+p[j*dilation:j*dilation+len(x)]*w[:,j]
+    return y,p[-hist:].clone() if hist else p[:0].clone()
+
+def text_rope(x,positions,nrot,base,factor=1.0):
+    """Text IMRoPE: all position axes equal; split-half GGML NEOX pairing."""
+    if not 0<nrot<=x.shape[-1] or nrot%2:raise ValueError("Unsupported rotary dimension")
+    freq=base**(-torch.arange(0,nrot,2,device=x.device,dtype=torch.float32)/nrot)
+    phase=positions.float()[:,None,None]*freq[None,None,:]/factor
+    a,b=x[...,:nrot//2],x[...,nrot//2:nrot]
+    c,s=phase.cos(),phase.sin()
+    return torch.cat((a*c-b*s,b*c+a*s,x[...,nrot:]),dim=-1)
+
+@dataclass(frozen=True)
+class Entry:
+    name:str
+    offset:int
+    size:int
+    fmt:str
+    shape:tuple
+
+def entries_for(ckpt,index):
+    prefix=f"blk.{index}." if index is not None else ""
+    if index is None:names=("output.weight","output_hc_down.weight","output_hc_norm.weight","output_hc_up.weight")
+    else:names=tuple(n for n in ckpt.tensors if n.startswith(prefix) and not n.endswith(("ffn_gate_exps.weight","ffn_up_exps.weight","ffn_down_exps.weight")))
+    entries={}
+    offset=0
+    for name in names:
+        t=ckpt.tensors[name];fmt=t.tensor_type.name
+        if fmt not in ("F32","BF16","Q8_0","Q4_0","IQ4_NL"):raise ValueError("Unsupported layer tensor "+name+" "+fmt)
+        shape=tuple(map(int,t.shape))
+        size=int(t.data.nbytes)
+        if fmt in ROW_BYTES:
+            if len(shape)!=2 or shape[0]%32 or size!=shape[0]//32*ROW_BYTES[fmt]*shape[1]:
+                raise ValueError("Invalid packed matrix "+name)
+        elif size!=int(np.prod(shape))*(4 if fmt=="F32" else 2):
+            raise ValueError("Invalid plain tensor "+name)
+        offset=align(offset)
+        entries[name.removeprefix(prefix)]=Entry(name,offset,size,fmt,shape)
+        offset+=size
+    spec=None;expert_offset=None
+    if index is not None:
+        spec,_=spec_for(ckpt.tensors,index)
+        expert_offset=align(offset)
+        offset=expert_offset+spec.experts*spec.stride
+    return entries,spec,expert_offset,align(offset)
+
+class LayerSlab(torch.nn.Module):
+    """One native cast per connected block, no nested casts or retained pointers."""
+    def __init__(self,ckpt,index,layout):
+        super().__init__()
+        import comfy.ops as ops
+        self.index=index
+        self.entries,self.spec,self.expert_offset,size=layout
+        raw=torch.zeros(1,size,dtype=torch.uint8)
+        dest=raw.numpy().reshape(-1)
+        for e in self.entries.values():
+            source=ckpt.tensors[e.name].data.view(np.uint8).reshape(-1)
+            np.copyto(dest[e.offset:e.offset+e.size],source)
+        if self.spec is not None:
+            spec,(g,u,d,_)=spec_for(ckpt.tensors,index)
+            bank=dest[self.expert_offset:self.expert_offset+spec.experts*spec.stride].reshape(spec.experts,spec.stride)
+            for tensor,rows,rb,lo,hi in ((g,spec.intermediate,spec.gu.row_bytes,0,spec.up_offset),
+                                      (u,spec.intermediate,spec.gu.row_bytes,spec.up_offset,spec.down_offset),
+                                      (d,spec.hidden,spec.down.row_bytes,spec.down_offset,spec.stride)):
+                src=raw_rows(tensor,spec.experts*rows,rb).reshape(spec.experts,-1)
+                np.copyto(bank[:,lo:hi],src)
+                if not np.array_equal(bank[:,lo:hi],src):raise RuntimeError("Expert packing mismatch")
+        self.bank=ops.manual_cast.Linear(size,1,bias=False,device="cpu",dtype=torch.uint8)
+        self.bank.weight=torch.nn.Parameter(raw,requires_grad=False)
+
+class SlabView:
+    """Request-local view of the current native lease; never store on model."""
+    def __init__(self,slab,raw,mode):
+        self.slab,self.raw,self.mode=slab,raw.reshape(-1),mode
+    def plain(self,name):
+        e=self.slab.entries[name]
+        if e.fmt not in ("F32","BF16"):raise ValueError("Expected plain tensor "+name)
+        return self.raw[e.offset:e.offset+e.size].view(torch.float32 if e.fmt=="F32" else torch.bfloat16).reshape(tuple(reversed(e.shape))).float()
+    def linear(self,name,x):
+        e=self.slab.entries[name]
+        if len(e.shape)==1:return x@self.plain(name)
+        if len(e.shape)!=2 or x.shape[-1]!=e.shape[0]:raise ValueError("Invalid projection "+name)
+        a=x.float().reshape(-1,e.shape[0]).contiguous()
+        if e.fmt in ("F32","BF16"):return (a@self.plain(name).T).reshape(*x.shape[:-1],e.shape[1])
+        raw=self.raw[e.offset:e.offset+e.size].view(e.shape[1],-1)
+        out=torch.empty(a.shape[0],e.shape[1],dtype=torch.float32,device=a.device)
+        # Actual checkpoint timings: Q8_1 wins vocabulary head and larger
+        # multi-token matrices; avoid extra quant launch on small decode mats.
+        q=None
+        if self.mode=="fast" and (e.shape[1]>=65536 or (len(a)>=4 and e.size>=8*MIB)):
+            q=torch.empty(len(a),e.shape[0]//32*36,dtype=torch.uint8,device=a.device)
+            q81_out(a,q)
+        dense_out(raw,a,out,e.fmt,q)
+        return out.reshape(*x.shape[:-1],e.shape[1])
+    def expert(self,x,ids,scores):
+        spec=self.slab.spec
+        raw=self.raw[self.slab.expert_offset:self.slab.expert_offset+spec.experts*spec.stride].view(spec.experts,spec.stride)
+        t,k=ids.shape
+        a=x.float().contiguous();ids=ids.long().contiguous();scores=scores.float().contiguous()
+        if t*k>4096:raise ValueError("Routed batch exceeds supported capacity")
+        if self.mode=="fp32":
+            plan,mid,parts,out=workspace(spec,t,k,a.device)
+            grouped_out(raw,spec,a,ids,scores,plan,mid,parts,out,tile=1 if t==1 else 4)
+        else:
+            plan,mid,parts,out,xq,hq=q81_workspace(spec,t,k,a.device)
+            sub=(8 if spec.gate_up_format=="Q4_0" else 16) if t==1 else 0
+            q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq,group32=True,fused_subwarp=sub)
+        return out
+
+@dataclass
+class RequestState:
+    position:int=0
+    tokens:list=field(default_factory=list)
+    conv:dict=field(default_factory=dict)
+    delta:dict=field(default_factory=dict)
+    kv:dict=field(default_factory=dict)
+    ple_conv:dict=field(default_factory=dict)
+    valid:bool=True
+
+class Qwen4TextModel(torch.nn.Module):
+    def __init__(self,ckpt,device,check,host_available,mode="fp32"):
+        super().__init__()
+        self.device=torch.device("cpu")
+        self.compute_device=device
+        self.mode=mode
+        if ckpt.architecture!="qwen4exp" or ckpt.nextn_predict_layers!=1:raise ValueError("Expected qwen4exp with one MTP block")
+        reader=ckpt.readers[0];prefix=ckpt.architecture+"."
+        def get(key,default=None):
+            v=metadata(reader,prefix+key,default)
+            if v is None:raise ValueError("Missing metadata "+prefix+key)
+            return v
+        self.n=ckpt.block_count;self.k=ckpt.top_k
+        self.h=int(get("embedding_length"));self.hc=int(get("hyper_connection.count"))
+        self.eps=float(get("attention.layer_norm_rms_epsilon"))
+        self.hk=int(get("ssm.group_count"));self.hv=int(get("ssm.time_step_rank"));self.ds=int(get("ssm.state_size"))
+        self.qsa_budget=int(get("attention.indexer.top_k"))
+        self.nrot=int(get("rope.dimension_count"));self.rope_base=float(get("rope.freq_base",10000.0))
+        scaling=get("rope.scaling.type","none")
+        if scaling not in ("none","linear"):raise ValueError("Unsupported RoPE scaling "+str(scaling))
+        self.rope_factor=float(get("rope.scaling.factor",1.0)) if scaling=="linear" else 1.0
+        self.attn_scale=float(get("attention.scale",0.0))
+        self.route_scale=float(get("expert_weights_scale",1.0)) or 1.0
+        self.ple_layer=int(get("ple.layers")[0])
+        self.ple_dilation=int(get("ple.ngram_size"))
+        if self.h!=2048 or self.hc!=4 or self.ds!=128 or self.hv%self.hk or self.eps<=0 or self.qsa_budget<8:
+            raise ValueError("Unsupported Qwen4 geometry")
+        self.max_context=min(self.qsa_budget,512,4096//self.k)
+        self.vocab=int(ckpt.tensors["token_embd.weight"].shape[1])
+        self.table=PhysicalRows(ckpt.tensors["per_layer_token_embd.weight"])
+        self.embedding=PhysicalRows(ckpt.tensors["token_embd.weight"])
+        self.ple_hash=PLEHash.from_checkpoint(ckpt,self.table.rows)
+        if self.ple_hash.heads*self.table.cols!=self.h:raise ValueError("PLE embedding width mismatch")
+        layouts=[entries_for(ckpt,i) for i in range(self.n+1)]
+        head_layout=entries_for(ckpt,None)
+        self.raw_bytes=sum(x[3] for x in layouts)+head_layout[3]
+        self.native_budget=sum(align(x[3],32*MIB) for x in layouts+[head_layout])
+        self.host_bytes=self.raw_bytes+self.table.raw.nbytes+self.embedding.raw.nbytes
+        free,_=torch.cuda.mem_get_info(device)
+        avail=host_available()
+        if free<self.native_budget+2*GIB:raise RuntimeError("Insufficient free VRAM for complete packed model + 2 GiB headroom")
+        if avail is None or avail<self.host_bytes+8*GIB:raise RuntimeError("Insufficient host RAM for full model and owned PLE/embedding + 8 GiB headroom")
+        self.budget={"raw_weight_bytes":self.raw_bytes,"estimated_native_bytes":self.native_budget,
+                     "host_bytes":self.host_bytes,"host_available":avail,"driver_free":int(free)}
+        self.blocks=torch.nn.ModuleList()
+        for i,layout in enumerate(layouts):
+            check()
+            self.blocks.append(LayerSlab(ckpt,i,layout))
+            log.warning("Strata assembled full block %s/%s",i+1,len(layouts))
+        self.head=LayerSlab(ckpt,None,head_layout)
+        def own(table,label):
+            original=table.raw;owned=np.empty_like(original)
+            chunk=max(1,64*MIB//table.row_bytes)
+            for lo in range(0,table.rows,chunk):
+                check();hi=min(table.rows,lo+chunk)
+                np.copyto(owned[lo:hi],original[lo:hi])
+                if lo//chunk%32==0:log.warning("Strata RAM %s %.2f/%.2f GiB",label,hi*table.row_bytes/GIB,original.nbytes/GIB)
+            table.raw=owned
+            # Do not retain the reader/mmap tensor through the owned table.
+            table.tensor=None
+        own(self.embedding,"token embedding")
+        own(self.table,"PLE")
+
+    def get_dtype(self):return torch.uint8
+    def embed(self,tokens):
+        return self.embedding.lookup(tokens).to(self.compute_device)
+    def ple_embed(self,tokens,history):
+        ids=self.ple_hash.indices(tokens,history).reshape(-1)
+        parts=[self.table.lookup(ids[i:i+4096]) for i in range(0,len(ids),4096)]
+        return torch.cat(parts).reshape(len(tokens),self.h).to(self.compute_device)
+    def mix(self,v,h,prefix,output=False):
+        norm=rms(h,v.plain(prefix+"_norm.weight").view(self.hc,self.h),self.eps)
+        flat=norm.flatten(1)
+        if output:
+            lo=v.linear(prefix+"_down.weight",flat)/self.hc;inject=None
+        else:
+            both=v.linear(prefix+"_down_inject.weight",flat)/self.hc
+            lo,inject=both[:,:-self.hc],both[:,-self.hc:]
+        gate=v.linear(prefix+"_up.weight",F.silu(lo)).reshape_as(norm)
+        return (norm*gate.sigmoid()).mean(1),inject
+    def combine(self,h,y,inj):
+        return h+y[:,None,:]*(2*inj.sigmoid())[:,:,None]
+    def ple(self,v,h,e,state,i):
+        key=v.linear("ple_key.weight",e).reshape_as(h)
+        value=v.linear("ple_value.weight",e)
+        key=rms(key,v.plain("ple_norm_key.weight").view(self.hc,self.h),self.eps)
+        query=rms(h,v.plain("ple_norm_query.weight").view(self.hc,self.h),self.eps)
+        dot=(key*query).sum(-1)/sqrt(self.h)
+        gate=(dot.sign()*dot.abs().clamp_min(1e-6).sqrt()).sigmoid()
+        gated=value[:,None,:]*gate[:,:,None]
+        normalized=rms(gated,v.plain("ple_norm_conv.weight").view(self.hc,self.h),self.eps).flatten(1)
+        conv,state.ple_conv[i]=causal_conv(normalized,v.plain("ple_conv1d.weight"),state.ple_conv.get(i),self.ple_dilation)
+        return h+gated+F.silu(conv).reshape_as(h)
+    def recurrent(self,v,x,state,i):
+        t=len(x)
+        qkvz=v.linear("attn_qkv_gate.weight",x)
+        channels=self.ds*(2*self.hk+self.hv)
+        z=qkvz[:,channels:].reshape(t,self.hv,self.ds)
+        qkv=qkvz[:,:channels]
+        ba=v.linear("ssm_beta_alpha.weight",x)
+        beta,alpha=ba.split(self.hv,dim=-1)
+        beta=beta.sigmoid()
+        gate=F.softplus(alpha+v.plain("ssm_dt.bias"))*v.plain("ssm_a")
+        conv,state.conv[i]=causal_conv(qkv,v.plain("ssm_conv1d.weight"),state.conv.get(i))
+        q,k,val=F.silu(conv).split((self.hk*self.ds,self.hk*self.ds,self.hv*self.ds),dim=-1)
+        q=q.reshape(t,self.hk,self.ds);k=k.reshape_as(q);val=val.reshape(t,self.hv,self.ds)
+        q=q*torch.rsqrt(q.square().sum(-1,keepdim=True)+self.eps)
+        k=k*torch.rsqrt(k.square().sum(-1,keepdim=True)+self.eps)
+        if i not in state.delta:state.delta[i]=x.new_zeros(self.ds,self.hv,self.ds)
+        out=torch.empty_like(val)
+        for j in range(t):
+            gdn_step_out(state.delta[i],q[j].contiguous(),k[j].contiguous(),val[j].contiguous(),
+                         gate[j].contiguous(),beta[j].contiguous(),out[j],pairing="tiled",backend="strata")
+        out=rms(out,v.plain("ssm_norm.weight"),self.eps)*z.sigmoid()
+        return v.linear("ssm_out.weight",out.flatten(1))
+    def attention(self,v,x,state,i,positions):
+        t=len(x)
+        dim=v.plain("attn_q_norm.weight").numel()
+        q=v.linear("attn_q.weight",x).reshape(t,-1,2,dim)
+        q,gate=q[:,:,0,:],q[:,:,1,:]
+        k=v.linear("attn_k.weight",x).reshape(t,-1,dim)
+        val=v.linear("attn_v.weight",x).reshape_as(k)
+        q=text_rope(rms(q,v.plain("attn_q_norm.weight"),self.eps),positions,self.nrot,self.rope_base,self.rope_factor)
+        k=text_rope(rms(k,v.plain("attn_k_norm.weight"),self.eps),positions,self.nrot,self.rope_base,self.rope_factor)
+        if i in state.kv:
+            oldk,oldv=state.kv[i];k=torch.cat((oldk,k),0);val=torch.cat((oldv,val),0)
+        state.kv[i]=(k,val)
+        if len(k)>self.max_context:raise RuntimeError("Context exceeds all-visible QSA envelope")
+        if q.shape[1]%k.shape[1]:raise ValueError("Invalid GQA head ratio")
+        ratio=q.shape[1]//k.shape[1]
+        mask=torch.arange(len(k),device=x.device)[None,:]<=positions[:,None]
+        y=F.scaled_dot_product_attention(q.transpose(0,1)[None],k.repeat_interleave(ratio,1).transpose(0,1)[None],
+                    val.repeat_interleave(ratio,1).transpose(0,1)[None],attn_mask=mask,dropout_p=0.0,
+                    scale=self.attn_scale or dim**-0.5)[0].transpose(0,1)
+        return v.linear("attn_output.weight",(y*gate.sigmoid()).flatten(1))
+    def ffn(self,v,x):
+        prob=v.linear("ffn_gate_inp.weight",x).softmax(-1)
+        score,ids=prob.topk(self.k,dim=-1)
+        score=score/score.sum(-1,keepdim=True)*self.route_scale
+        routed=v.expert(x,ids,score)
+        shared=v.linear("ffn_down_shexp.weight",F.silu(v.linear("ffn_gate_shexp.weight",x))*v.linear("ffn_up_shexp.weight",x))
+        return routed+shared*v.linear("ffn_gate_inp_shexp.weight",x).sigmoid()[:,None]
+    def block(self,slab,h,state,i,positions,ple=None):
+        import comfy.ops as ops
+        with ops.CastBiasWeightContext(slab.bank,input=None,dtype=torch.uint8,device=h.device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
+            if bias is not None or raw.device!=h.device:raise RuntimeError("Invalid layer slab lease")
+            v=SlabView(slab,raw,self.mode)
+            if ple is not None:h=self.ple(v,h,ple,state,i)
+            x,inj=self.mix(v,h,"hc_attn")
+            y=self.recurrent(v,x,state,i) if "attn_qkv_gate.weight" in slab.entries else self.attention(v,x,state,i,positions)
+            h=self.combine(h,y,inj)
+            x,inj=self.mix(v,h,"hc_ffn")
+            h=self.combine(h,self.ffn(v,x),inj)
+            del v,raw
+        return h
+    def logits(self,h,mtp=False):
+        import comfy.ops as ops
+        slab=self.blocks[-1] if mtp else self.head
+        with ops.CastBiasWeightContext(slab.bank,input=None,dtype=torch.uint8,device=h.device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
+            if bias is not None or raw.device!=h.device:raise RuntimeError("Invalid output mixer lease")
+            v=SlabView(slab,raw,self.mode)
+            x,_=self.mix(v,h,"nextn.hc_head" if mtp else "output_hc",output=True)
+            if not mtp:out=v.linear("output.weight",x)
+            del v,raw
+        if mtp:
+            with ops.CastBiasWeightContext(self.head.bank,input=None,dtype=torch.uint8,device=h.device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
+                if bias is not None or raw.device!=h.device:raise RuntimeError("Invalid shared output lease")
+                v=SlabView(self.head,raw,self.mode);out=v.linear("output.weight",x);del v,raw
+        return out
+    def forward(self,tokens,state,check=lambda:None,all_logits=False):
+        if not state.valid or not tokens or state.position+len(tokens)>self.max_context or any(t<0 or t>=self.vocab for t in tokens):raise ValueError("Invalid request or short-context limit")
+        # Invalidate until the whole operation commits; never reuse state on failure.
+        state.valid=False
+        e=self.ple_embed(tokens,state.tokens)
+        h=self.embed(tokens)[:,None,:].expand(-1,self.hc,-1).contiguous()
+        pos=torch.arange(state.position,state.position+len(tokens),device=h.device)
+        for i,slab in enumerate(self.blocks[:-1]):
+            check();h=self.block(slab,h,state,i,pos,e if i==self.ple_layer else None)
+        logits=self.logits(h if all_logits else h[-1:])
+        state.position+=len(tokens);state.tokens=(state.tokens+list(tokens))[-self.ple_hash.ngram+1:]
+        state.valid=True
+        return logits,h
+    def draft(self,tokens,previous_hidden,state,check=lambda:None,all_logits=False):
+        import comfy.ops as ops
+        if not state.valid or not tokens or state.position+len(tokens)>self.max_context or previous_hidden.shape!=(len(tokens),self.hc,self.h):raise ValueError("Invalid MTP request")
+        state.valid=False
+        slab=self.blocks[-1];e=self.embed(tokens)
+        pos=torch.arange(state.position,state.position+len(tokens),device=e.device)
+        with ops.CastBiasWeightContext(slab.bank,input=None,dtype=torch.uint8,device=e.device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
+            if bias is not None or raw.device!=e.device:raise RuntimeError("Invalid MTP input lease")
+            v=SlabView(slab,raw,self.mode)
+            hn=rms(previous_hidden.flatten(1),v.plain("nextn.hnorm.weight"),self.eps).reshape_as(previous_hidden)
+            en=rms(e,v.plain("nextn.enorm.weight"),self.eps)[:,None,:].expand_as(hn)
+            h=v.linear("nextn.eh_proj.weight",torch.cat((en,hn),dim=-1))
+            del v,raw
+        check();h=self.block(slab,h,state,self.n,pos)
+        out=self.logits(h if all_logits else h[-1:],mtp=True)
+        state.position+=len(tokens);state.valid=True
+        return out,h
