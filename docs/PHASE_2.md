@@ -33,3 +33,7 @@ See [HEADLESS_QUALIFICATION.md](HEADLESS_QUALIFICATION.md). From the source chec
 ## Hardware state qualification update
 
 Both headless writable-state stages passed on RTX 4090 with AIMDO enabled and ModelPatcherDynamic. Six cycles recovered exactly 32 MiB of driver free memory per unload, with output/snapshot parity and constant live Torch bytes within each allocator. See [state qualification results](qualification/RTX4090-PHASE2-STATE.md). The supplied summary covers only state; weight and lease lifecycle results remain outstanding. No real-model acceleration or full native integration pass is claimed.
+
+## Full headless hardware qualification update
+
+All six initial headless stages passed on the installed ComfyUI with AIMDO enabled, across both allocators. The remaining weight and lease tests are no longer outstanding. All 18 weight and six state unload cycles recovered exactly 32 MiB of driver free memory. Both Strata weight probes returned to their pre-probe driver free baselines and zero live Torch bytes. See [complete headless qualification](qualification/RTX4090-PHASE2-HEADLESS.md). Proceed to packed operator development; preserve the remaining production integration gates. Custom node installation is not required for the next standalone tests.
