@@ -7,7 +7,11 @@ pytestmark=pytest.mark.cuda
 def compare_codes(q,x):
     ref=quantize_reference(x.cpu())
     got=q.cpu()
-    torch.testing.assert_close(got,ref,rtol=0,atol=0)
+    mismatch=(got!=ref).reshape(-1,36)
+    counts=mismatch.sum(0)
+    detail={i:int(v) for i,v in enumerate(counts) if v}
+    assert not detail, f"Q8_1 byte mismatches by block offset: {detail}; total {int(counts.sum())}"
+
 
 @pytest.mark.parametrize("kind",["zero","ties","random","clamp"])
 def test_quant(cuda_extension,kind):
@@ -103,3 +107,32 @@ def test_contract(cuda_extension):
         op(raw,x,i,w,plan,mid,parts,out,xq[:,:-1].contiguous(),hq,0,2,1)
     with pytest.raises(RuntimeError,match="overlaps"):
         op(raw,x,i,w,plan,mid,parts,x,xq,hq,0,2,1)
+
+
+def header_fixture():
+    # Four different sums, identical absolute maximum; the half encoding is
+    # not the same as truncating the sum to an integer byte.
+    x=torch.zeros(2,64,dtype=torch.float32)
+    b=x.view(-1,32)
+    b[:,:3]=torch.tensor([[127.,0.5,-1.5],[-127.,-0.5,1.5],
+                         [127.,-109.5,0.],[-127.,109.5,0.]])
+    expected=torch.tensor([126.,-126.,17.5,-17.5],dtype=torch.float16)
+    return x,expected
+
+def test_half2_header_exact(cuda_extension):
+    import struct
+    x,sums=header_fixture()
+    dev=cuda_extension
+    q=torch.full((2,72),0xA5,device=dev,dtype=torch.uint8)
+    q81_out(x.to(dev),q)
+    for block,value in zip(q.cpu().view(-1,36),sums):
+        assert bytes(block[:4].tolist())==struct.pack("<ee",1.,value.item())
+    compare_codes(q,x)
+
+def test_header_alignment(cuda_extension):
+    x=torch.zeros(1,32,device=cuda_extension)
+    raw=torch.full((37,),0xA5,device=cuda_extension,dtype=torch.uint8)
+    q=raw[1:].view(1,36)
+    with pytest.raises(RuntimeError,match="header alignment"):
+        q81_out(x,q)
+    assert (raw==0xA5).all()

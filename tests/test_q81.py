@@ -31,3 +31,21 @@ def test_nonfinite():
 def test_geometry(n):
     with pytest.raises(ValueError):
         quantize_reference(torch.ones(1,n))
+
+
+def header_fixture():
+    # Four different sums, identical absolute maximum; the half encoding is
+    # not the same as truncating the sum to an integer byte.
+    x=torch.zeros(2,64,dtype=torch.float32)
+    b=x.view(-1,32)
+    b[:,:3]=torch.tensor([[127.,0.5,-1.5],[-127.,-0.5,1.5],
+                         [127.,-109.5,0.],[-127.,109.5,0.]])
+    expected=torch.tensor([126.,-126.,17.5,-17.5],dtype=torch.float16)
+    return x,expected
+
+def test_header_bit_patterns():
+    import struct
+    x,sums=header_fixture()
+    q=quantize_reference(x).view(-1,36)
+    for block,value in zip(q,sums):
+        assert bytes(block[:4].tolist())==struct.pack("<ee",1.,value.item())

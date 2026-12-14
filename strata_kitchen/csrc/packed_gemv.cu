@@ -350,15 +350,18 @@ __global__ void q81_quant(const float* x,uint8_t* q,int64_t rows,int64_t cols,
             a=fmaxf(a,__shfl_xor_sync(0xffffffff,a,o));
             s+=__shfl_xor_sync(0xffffffff,s,o);
         }
-        float d=fminf(a/127.f,65504.f);
-        float z=finite&&d>0?roundf(v/d):0.f;
+        float d=fminf(__fdiv_rn(a,127.f),65504.f);
+        float z=finite&&d>0?roundf(__fdiv_rn(v,d)):0.f;
         int c=int(fmaxf(-127.f,fminf(127.f,z)));
         uint8_t* dst=q+(i/32)*36;
         dst[4+lane]=uint8_t(c);
         if(lane==0) {
-            unsigned hd=__half_as_ushort(__float2half(finite?d:__int_as_float(0x7fc00000)));
-            unsigned hs=__half_as_ushort(__float2half(finite?fmaxf(-65504.f,fminf(65504.f,s)):__int_as_float(0x7fc00000)));
-            dst[0]=hd;dst[1]=hd>>8;dst[2]=hs;dst[3]=hs>>8;
+            // Store the two halves as one aligned header, matching upstream
+            // block_q8_1::ds. Avoid four scalar byte stores and half->ushort
+            // extraction (hardware report 20261214: corrupt sum low byte).
+            const float scale=finite?d:__int_as_float(0x7fc00000);
+            const float sum=finite?fmaxf(-65504.f,fminf(65504.f,s)):__int_as_float(0x7fc00000);
+            *reinterpret_cast<__half2*>(dst)=__floats2half2_rn(scale,sum);
         }
     }
 }
@@ -371,6 +374,7 @@ void q81_out_cuda(const at::Tensor& x,at::Tensor q) {
     const auto dev=x.device();
     check(x,dev,at::kFloat);check(q,dev,at::kByte);
     TORCH_CHECK(x.dim()==2&&q.dim()==2&&x.size(0)>0&&x.size(1)>0&&x.size(1)%32==0&&q.size(0)==x.size(0)&&q.size(1)==x.size(1)/32*36,"Invalid Q8_1 geometry");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(q.data_ptr())%alignof(__half2)==0,"Q8_1 header alignment");
     TORCH_CHECK(!overlaps(x,q),"Q8_1 output overlaps input");
     const c10::cuda::CUDAGuard guard(dev);
     const auto* prop=at::cuda::getDeviceProperties(x.get_device());
@@ -496,6 +500,7 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
     const int64_t off=2*f*(h/256)*gb,stride=off+h*(f/256)*db;
     TORCH_CHECK(raw.size(1)==stride,"Invalid packed expert stride");
     TORCH_CHECK(xq.dim()==2&&hq.dim()==2&&xq.size(0)==t&&xq.size(1)==h/32*36&&hq.size(0)==t*k&&hq.size(1)==f/32*36,"Invalid Q8_1 scratch geometry");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(xq.data_ptr())%alignof(__half2)==0&&reinterpret_cast<uintptr_t>(hq.data_ptr())%alignof(__half2)==0,"Q8_1 scratch header alignment");
     const at::Tensor writes[]={plan,mid,parts,out,xq,hq};
     const at::Tensor reads[]={raw,x,ids,scores};
     for(int i=0;i<6;++i) {
