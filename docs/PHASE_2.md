@@ -25,3 +25,7 @@ Repeat with native backend if needed to isolate failures in native casting versu
 - Pressure from a second managed model, clone switching, actual diffusion/LLM workflow switching, cancellation under native execution.
 - Matched full-layer comparison versus Kitchen fused GDN; shape and patch-aware model adapters.
 - Explicit model-local acceleration configuration. No transparent default loader hook or automatic enablement until the above tests pass.
+
+## Headless qualification before installing the node
+
+See [HEADLESS_QUALIFICATION.md](HEADLESS_QUALIFICATION.md). From the source checkout, run python scripts/qualify_comfy.py --comfy-root ~/ComfyUI in the existing virtual environment. No custom node installation or server startup required. Complete all six independent stages before trying the workflow node. Headless tests still need to run on the target installation.
