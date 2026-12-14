@@ -1,6 +1,7 @@
 """Lossless GGML block storage and eager FP32 reference decoding.
 
-No quantization, custom allocator, persistent GPU codebook, or fused kernel.
+No requantization, custom allocator or persistent runtime GPU allocation.
+CUDA fused GEMV is explicitly selected; eager FP32 reference remains available.
 Offsets and codebooks follow the pinned ggml source in packed_tables.py.
 """
 from dataclasses import dataclass

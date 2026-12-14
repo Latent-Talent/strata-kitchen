@@ -91,13 +91,14 @@ def _environment(allocator=None, library=None):
     return env
 
 
-def _pytest(allocator, library, check_interrupt):
+def _pytest(allocator, library, check_interrupt, paths=()):
     with tempfile.TemporaryDirectory(prefix="strata-test-") as tmp:
         xml = Path(tmp) / "tests.xml"
         args = ["-m", "pytest", "-q", "-m", "cuda" if allocator else "not cuda",
                 "--junitxml", str(xml)]
         if allocator:
             args.append("--require-cuda")
+        args.extend(paths)
         data = _child(args, _environment(allocator, library), check_interrupt)
         counts = None
         if xml.is_file():
@@ -178,8 +179,17 @@ def _overall(stages):
     return "inconclusive"
 
 
+def stage_count(profile, allocator_mode):
+    if profile not in ("packed_phase3", "baseline", "full"):
+        raise ValueError("Invalid qualification profile")
+    if allocator_mode not in ("both_standalone", "active_only"):
+        raise ValueError("Invalid allocator mode")
+    n = 2 if allocator_mode == "both_standalone" else 1
+    return 1 + (4 + 3*n if profile != "packed_phase3" else 0) + (2 + 2*n if profile != "baseline" else 0)
+
+
 def run_report(output_dir, *, cycles=3, iterations=200, repeats=5,
-               allocator_mode="both_standalone", progress=None):
+               allocator_mode="both_standalone", profile="packed_phase3", progress=None):
     """Run existing qualification against this process and isolated Torch workers.
 
     No real checkpoint is loaded; native admission may evict idle models.
@@ -193,19 +203,21 @@ def run_report(output_dir, *, cycles=3, iterations=200, repeats=5,
 
     if not 1 <= cycles <= 10 or not 10 <= iterations <= 2000 or not 1 <= repeats <= 10:
         raise ValueError("Invalid qualification settings")
-    if allocator_mode not in ("both_standalone", "active_only"):
-        raise ValueError("Invalid allocator mode")
+    total_stages = stage_count(profile, allocator_mode)
+    packed = profile != "baseline"
+    baseline = profile != "packed_phase3"
 
     directory = Path(output_dir) / "strata-kitchen"
     directory.mkdir(parents=True, exist_ok=True)
     filename = "qualification-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8] + ".json"
     path = directory / filename
-    report = {"schema": "strata-kitchen-qualification-v1", "status": "running",
+    report = {"schema": "strata-kitchen-qualification-v2", "status": "running",
               "started_utc": _now(), "settings": {"cycles": cycles, "iterations": iterations,
-              "repeats": repeats, "allocator_mode": allocator_mode},
+              "repeats": repeats, "allocator_mode": allocator_mode, "profile": profile},
               "scope": {"native": "actual running ComfyUI, active allocator only",
                         "standalone": "isolated Torch workers; no second AIMDO initialization",
-                        "limitations": "synthetic operators and memory tests, not LLM throughput or concurrent/forced-pressure qualification"},
+                        "limitations": "synthetic operators and memory tests, not LLM throughput or concurrent/forced-pressure qualification",
+                        "packed": "Q4_K/IQ4_XS/IQ3_S byte-exact storage, fused same-bank GEMV and native packed lease"},
               "environment": {"python": sys.version, "platform": platform.platform(),
                               "torch": str(torch.__version__), "torch_cuda": torch.version.cuda,
                               "comfy_commit": _revision(Path(mm.__file__).resolve().parents[1]),
@@ -251,7 +263,6 @@ def run_report(output_dir, *, cycles=3, iterations=200, repeats=5,
         if active not in ("native", "cudaMallocAsync"):
             raise RuntimeError("Unsupported active allocator: " + active)
         allocators = ("native", "cudaMallocAsync") if allocator_mode == "both_standalone" else (active,)
-        total_stages = 2 + 3 + 3 * len(allocators)
         report["environment"].update(gpu=torch.cuda.get_device_name(device), device=str(device),
                                      visible_cuda_devices=torch.cuda.device_count(), allocator=active,
                                      aimdo_enabled=bool(memory.aimdo_enabled),
@@ -272,7 +283,11 @@ def run_report(output_dir, *, cycles=3, iterations=200, repeats=5,
                 return {"status": "passed"}
 
             native_ready = stage("runtime_preflight", preflight) == "passed"
-            cpu_ready = stage("cpu_tests", lambda: _pytest(None, None, check)) == "passed"
+            baseline_cpu = ("tests/test_ops.py", "tests/test_gdn.py", "tests/test_native_lease.py",
+                            "tests/test_headless_runner.py", "tests/test_qualification_report.py")
+            baseline_cuda = ("tests/test_cuda.py", "tests/test_gdn_cuda.py")
+            cpu_ready = (stage("cpu_tests", lambda: _pytest(None, None, check, baseline_cpu)) == "passed") if baseline else False
+            packed_cpu_ready = (stage("packed_cpu_tests", lambda: _pytest(None, None, check, ("tests/test_packed.py",))) == "passed") if packed else False
 
             def child_guard(fn):
                 if torch.cuda.device_count() != 1:
@@ -285,35 +300,60 @@ def run_report(output_dir, *, cycles=3, iterations=200, repeats=5,
 
             # Qualify plain Torch kernels first. The live CUDA context is not
             # used for these tests; a child failure cannot poison it.
-            gpu_ready = {}
-            for allocator in allocators:
-                gpu_ready[allocator] = stage(allocator + "_gpu_tests",
-                      lambda a=allocator: child_guard(lambda: _pytest(a, library, check))) == "passed"
-                for name in ("moe_combine", "gdn_step"):
-                    stage(allocator + "_benchmark_" + name,
-                          lambda a=allocator, n=name: child_guard(
-                              lambda: _benchmark(n, a, library, iterations, repeats, check))
-                          if gpu_ready[a] else {"status": "inconclusive",
-                              "reason": "Standalone CUDA correctness tests did not pass"})
+            if baseline:
+                gpu_ready = {}
+                for allocator in allocators:
+                    gpu_ready[allocator] = stage(allocator + "_gpu_tests",
+                          lambda a=allocator: child_guard(lambda: _pytest(a, library, check, baseline_cuda))) == "passed"
+                    for name in ("moe_combine", "gdn_step"):
+                        stage(allocator + "_benchmark_" + name,
+                              lambda a=allocator, n=name: child_guard(
+                                  lambda: _benchmark(n, a, library, iterations, repeats, check))
+                              if gpu_ready[a] else {"status": "inconclusive",
+                                  "reason": "Standalone CUDA correctness tests did not pass"})
 
-            # Real native cast and writable-state paths on the execution
-            # thread, using the existing server's AIMDO and active allocator.
-            # After an in-process native failure, stop other native tests.
-            for suite in ("weights", "leases", "state"):
-                def native(s=suite):
-                    from .headless import run_suite
+                # Real native cast and writable-state paths on the execution
+                # thread, using the existing server's AIMDO and active allocator.
+                # After an in-process native failure, stop other native tests.
+                for suite in ("weights", "leases", "state"):
+                    def native(s=suite):
+                        from .headless import run_suite
+                        before = _memory(torch, device, mm)
+                        result = run_suite(s, cycles)
+                        after = _memory(torch, device, mm)
+                        return {**result, "allocator": active,
+                                "process": "running_comfyui", "before": before, "after": after}
+                    if native_ready and cpu_ready and gpu_ready.get(active, False):
+                        native_ready = stage("live_" + suite, native) == "passed"
+                    else:
+                        stage("live_" + suite, lambda: {"status": "inconclusive",
+                              "reason": "Preflight, CPU, active CUDA tests or earlier live native stage did not pass"})
+            if packed:
+                packed_gpu_ready = {}
+                for allocator in allocators:
+                    packed_gpu_ready[allocator] = stage(
+                        allocator + "_packed_cuda_tests",
+                        lambda a=allocator: child_guard(
+                            lambda: _pytest(a, library, check, ("tests/test_packed_cuda.py",)))) == "passed"
+                    stage(allocator + "_benchmark_packed",
+                          lambda a=allocator: child_guard(
+                              lambda: _benchmark("packed", a, library, iterations, repeats, check))
+                          if packed_cpu_ready and packed_gpu_ready[a] else {"status": "inconclusive",
+                              "reason": "Packed CPU or CUDA correctness tests did not pass"})
+                def native_packed():
+                    from .packed_probe import run_packed_probe
                     before = _memory(torch, device, mm)
-                    result = run_suite(s, cycles)
+                    result = run_packed_probe(cycles)
                     after = _memory(torch, device, mm)
-                    return {**result, "allocator": active,
-                            "process": "running_comfyui", "before": before, "after": after}
-                if native_ready and cpu_ready and gpu_ready.get(active, False):
-                    native_ready = stage("live_" + suite, native) == "passed"
+                    return {**result, "allocator": active, "process": "running_comfyui",
+                            "before": before, "after": after}
+                if native_ready and packed_cpu_ready and packed_gpu_ready.get(active, False):
+                    stage("live_packed_bank", native_packed)
                 else:
-                    stage("live_" + suite, lambda: {"status": "inconclusive",
-                          "reason": "Preflight, CPU, active CUDA tests or earlier live native stage did not pass"})
+                    stage("live_packed_bank", lambda: {"status": "inconclusive",
+                          "reason": "Preflight, packed correctness, or earlier live native stage did not pass"})
             report["after"] = _memory(torch, device, mm)
-        report["status"] = _overall(report["stages"])
+        report["status"] = _overall(report["stages"]) if len(report["stages"]) == total_stages else "inconclusive"
     except Exception as exc:
         report["status"] = "failed"
         report["error"] = str(exc)

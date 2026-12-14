@@ -13,6 +13,7 @@ def run(args):
     if torch.cuda.get_device_capability(device) != (8, 9):
         raise RuntimeError("SM89 required")
     load_extension(args.extension)
+    torch.set_float32_matmul_precision("highest")
     results = []
     for fmt in BLOCK_BYTES:
         for rows, cols, tokens in ((512,2048,1),(2048,512,1),(2048,2048,1),(512,2048,4),(2048,512,16)):
