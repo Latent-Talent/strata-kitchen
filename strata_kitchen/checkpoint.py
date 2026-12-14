@@ -14,7 +14,8 @@ from .packed import BLOCK_BYTES
 from .routed import ExpertSpec
 
 SPLIT = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
-GATE = re.compile(r"^blk\.(\d+)\.ffn_gate_exps\.weight$")
+GATE = re.compile(r"^blk\.(\d+)\.ffn_(?:gate_exps|gate_up_exps|down_exps|gate_inp)\.weight$")
+SUPPORTED_ARCHITECTURES = frozenset(("qwen4_moe", "qwen4exp"))
 
 
 def split_paths(path):
@@ -117,20 +118,29 @@ class Checkpoint:
                 if t.name in self.tensors:
                     raise ValueError("Duplicate tensor across shards: "+t.name)
                 self.tensors[t.name]=t
-        if arches!={"qwen4_moe"}:
-            raise ValueError(f"Expected qwen4_moe, found {sorted(arches)}")
+        if len(arches)!=1 or not arches.issubset(SUPPORTED_ARCHITECTURES):
+            raise ValueError(f"Expected one Qwen4 architecture ({sorted(SUPPORTED_ARCHITECTURES)}), found {sorted(arches)}")
+        self.architecture=next(iter(arches))
         first=self.readers[0]
+        if metadata(first,"general.architecture")!=self.architecture:
+            raise ValueError("Missing architecture in first GGUF shard")
         total=metadata(first,"split.tensors.count")
         if total is not None and int(total)!=len(self.tensors):
             raise ValueError("Incomplete split tensor count")
         self.name=metadata(first,"general.name","")
-        self.block_count=int(metadata(first,"qwen4_moe.block_count",0))
-        self.top_k=int(metadata(first,"qwen4_moe.expert_used_count",8))
+        prefix=self.architecture+"."
+        self.total_block_count=int(metadata(first,prefix+"block_count",0))
+        self.nextn_predict_layers=int(metadata(first,prefix+"nextn_predict_layers",0))
+        self.top_k=int(metadata(first,prefix+"expert_used_count",0))
+        if self.total_block_count<=0 or not 0<=self.nextn_predict_layers<self.total_block_count:
+            raise ValueError("Invalid architecture block_count / nextn_predict_layers")
         if not 1<=self.top_k<=15:
-            raise ValueError("Unsupported expert_used_count")
+            raise ValueError("Missing or unsupported architecture expert_used_count")
+        # llama.cpp qwen4exp stores appended next-n blocks in block_count.
+        self.block_count=self.total_block_count-self.nextn_predict_layers
         self.layers=[]
-        for i in sorted(int(m.group(1)) for name in self.tensors if (m:=GATE.fullmatch(name))):
-            item={"layer":i}
+        for i in sorted({int(m.group(1)) for name in self.tensors if (m:=GATE.fullmatch(name))}):
+            item={"layer":i,"role":"base" if i<self.block_count else "mtp" if i<self.total_block_count else "extra"}
             try:
                 spec,_=spec_for(self.tensors,i)
                 item.update(status="supported",experts=spec.experts,hidden=spec.hidden,
@@ -141,17 +151,19 @@ class Checkpoint:
             self.layers.append(item)
 
     def inventory(self):
-        return {"files":self.files,"architecture":"qwen4_moe","name":self.name,"block_count":self.block_count,
+        return {"files":self.files,"architecture":self.architecture,"name":self.name,"block_count":self.block_count,
+                "total_block_count":self.total_block_count,"nextn_predict_layers":self.nextn_predict_layers,
                 "top_k":self.top_k,"tensor_count":len(self.tensors),
                 "tensor_types":dict(Counter(t.tensor_type.name for t in self.tensors.values())),
                 "layers":self.layers,
+                "tensor_inventory":[{"name":t.name,"format":t.tensor_type.name,"shape":list(map(int,t.shape)),"bytes":int(t.data.nbytes)} for t in self.tensors.values()],
                 "ple_tensors":[n for n in self.tensors if "per_layer" in n or "ple" in n],
                 "mtp_candidate_tensors":[n for n in self.tensors if "mtp" in n or "nextn" in n or
-                    (self.block_count and (m:=re.match(r"blk\.(\d+)\.",n)) and int(m.group(1))>=self.block_count)]}
+                    ((m:=re.match(r"blk\.(\d+)\.",n)) and self.block_count<=int(m.group(1))<self.total_block_count)]}
 
     def select(self,selection):
         supported=[v["layer"] for v in self.layers if v["status"]=="supported" and
-                   (not self.block_count or v["layer"]<self.block_count)]
+                   v["role"]=="base"]
         if selection.strip()=="auto":
             return list(dict.fromkeys([supported[0],supported[len(supported)//2],supported[-1]])) if supported else []
         chosen=list(dict.fromkeys(int(v.strip()) for v in selection.split(",")))

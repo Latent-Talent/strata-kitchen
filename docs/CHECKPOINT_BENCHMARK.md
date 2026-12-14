@@ -49,3 +49,22 @@ until implemented and verified. Do not benchmark with the 256-expert
 synthetic qualification as a substitute.
 
 The report includes independently decoded sample rows from gguf-py (up to 27 rows per projection), per-layer admission and synchronized cast acquisition time, and complete FP32 module timing including lease and scratch allocations. These are distinct from hot kernel latency. The split filename remains logical when files are symlinks. Fused candidates remain opt-in.
+
+
+## qwen4exp compatibility repair
+
+Maintainer checkpoint report checkpoint-20261214T070735Z-e3659720.json,
+revision b51a9fd538b559c928eb7fc3cfce8b071f69a9e5, failed before any bank computation because the GGUF declares
+general.architecture=qwen4exp, not qwen4_moe. The extension loaded successfully.
+Accept the two explicit architecture names only; resolve block_count,
+expert_used_count and nextn_predict_layers under the declared metadata
+prefix. The llama.cpp src/models/qwen4exp.cpp contract uses appended next-n
+blocks: total block count includes the drafter, and only the base layers
+are eligible for the routed benchmark. Report both counts, actual
+architecture, layer roles, and the full tensor inventory (names, shapes,
+formats, bytes) to diagnose further checkpoint-specific mismatches. No
+format or shape guard relaxed. MTP presence is inventoried, not executed.
+Combined gate/up tensors are detected for inventory but not yet supported
+by this separate gate/up packing implementation. Python-only repair; no
+CUDA rebuild required. Regression tests use mocked GGUF reader metadata
+and validate MTP exclusion and unsupported architecture rejection.
