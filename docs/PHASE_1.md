@@ -66,4 +66,4 @@ Both microbenchmarks time isolated operators; neither establishes full-model thr
 
 ## Hardware qualification update
 
-See [RTX 4090 results, December 13](qualification/RTX4090-20261213.md). User-run CUDA build and 30/30 GPU tests succeeded with both allocator settings. The qualification runner reached its final report. Native allocator MoE reduction speedup over the eager reference was 6.54–9.14x. Full GDN and asynchronous allocator benchmark numbers are not yet supplied. This validates the standalone bridge, not AIMDO integration or overall model speed.
+See [RTX 4090 results, December 13](qualification/RTX4090-20261213.md). User-run CUDA build and 30/30 GPU tests succeeded with both allocator settings. The qualification runner reached its final report. Native allocator MoE reduction speedup over the eager reference was 6.54–9.14x. Full GDN and asynchronous allocator benchmark numbers are now recorded. All eight qualification stages exited successfully; standalone qualification is complete. This validates the standalone bridge, not AIMDO integration or overall model speed.
