@@ -16,7 +16,8 @@ def quantize_reference(x):
     a=b.abs().amax(-1,keepdim=True)
     d=(a/127).clamp(max=65504)
     v=b/torch.where(d>0,d,1)
-    q=(v.abs()+0.5).floor()*v.sign()
+    a0=v.abs().floor()
+    q=(a0+(v.abs()-a0>=0.5).to(v.dtype))*v.sign()
     q=torch.where(finite&(d>0),q.clamp(-127,127),0).to(torch.int8)
     s=b
     idx=torch.arange(32,device=x.device)

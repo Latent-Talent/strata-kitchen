@@ -1,0 +1,7 @@
+# Phase 4 hardware qualification
+
+Maintainer report qualification-20261214T060920Z-31b54591.json; tested ca6ca4f9e25b4d3f00950d01e5f2a22e19e1d090, ComfyUI 9d1abc0aca81b7fc0fe8a7e8817560910e83ffac, Kitchen 0.2.43, AIMDO 0.6.2, RTX4090, Torch 2.15.0+cu132. Library SHA256 db313f6fb43f88a2fbddab9712e5323cedb2a2e0890af3ee8aa3241fb25992aa. Seven stages passed in 33.00 s. 30 CPU tests, 13 GPU tests per allocator, no skips or errors. 30 configurations all reported zero normalized error vs sequential FP32 packed reference.
+
+Native grouped tile4 vs sequential range 8.79–42.70x; async 5.71–67.11x. Python sequential path includes launch overhead, not a production optimized baseline. For async IQ3_S/Q4_K, T1 spread tile1 94.04us/tile4 94.74us; T4 hot 148.35/72.72us; T4 spread 154.30/128.50us; T16 hot 569.42/242.31us; T16 spread 523.96/282.09us. Tile1 generally better single-token, tile4 improves repeated expert groups at T4/T16. Timing variation notable for async single-token and Q4_K sequential hot T4; do not extrapolate model throughput.
+
+Live combined bank 47,710,208 bytes, 32 experts, 2048/512 dimensions. All 3 cycles native residency 67,108,864 -> 0 bytes, exact driver free delta 67,108,864, same normalized max error 3.33e-7 output / 3.55e-7 parts. Final zero live Torch allocation, loaded models and pending leases. 110 MiB driver difference start/end, 32 MiB reserved Torch, 78 MiB unattributed, matches earlier independent runs. No progressive cycle loss. Synthetic bank, not real model pressure. Advance to Q8_1/DP4A, no repeat baseline required.

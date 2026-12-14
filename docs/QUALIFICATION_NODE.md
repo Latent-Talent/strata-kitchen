@@ -35,3 +35,7 @@ Rebuild command (with ComfyUI stopped): activate the existing ComfyUI venv in th
 ## Routed Phase 4 profile (default)
 
 Seven stages (five active_only). Runtime preflight, routed CPU reference and profile runner tests, two isolated allocator CUDA correctness suites and matched grouped expert benchmarks, live mixed-format packed bank with native cast/reclamation. See [Phase 4](PHASE_4.md) for pinned Strata source references and deliberate deviations. The three providers measured are previous sequential packed GEMV calls, grouped tile1 and grouped tile4. No rerun of previously qualified baseline/packed tests unless full is selected. The new CUDA operator must be rebuilt and the server restarted. Upload one JSON report as before. Q8_1, real checkpoints and end-to-end throughput remain unqualified.
+
+## Q8_1 Phase 5 (default)
+
+Select q81_phase5. Seven stages (five active_only), matched DP4A vs grouped FP32 timings, separate quantization delta and staged reference parity, live native lease. Rebuild first. Full includes 29 stages (20 active_only). See [Q8 phase](Q8_PHASE.md).
