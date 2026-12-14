@@ -80,20 +80,29 @@ class StrataKitchenCheckpointBenchmark:
             "iterations":("INT",{"default":50,"min":1,"max":200}),
             "repeats":("INT",{"default":3,"min":1,"max":5}),
             "include_fused":("BOOLEAN",{"default":False}),
+            "profile":(["sequence","isolated"],{"default":"sequence"}),
+            "bank_limit":("INT",{"default":0,"min":0,"max":256}),
         }}
     RETURN_TYPES=("STRING","STRING")
     RETURN_NAMES=("report_path","status")
     FUNCTION="execute"
     CATEGORY="Strata Kitchen/Diagnostics"
     OUTPUT_NODE=True
-    DESCRIPTION="Benchmark actual GGUF expert weights and router under native AIMDO. Artificial hidden states; not full LLM generation."
+    DESCRIPTION="Sequential actual GGUF expert-bank residency, auxiliary rows and sweeps; isolated retains earlier single-bank test. Artificial inputs; not full LLM generation. Use idle ComfyUI."
     @classmethod
     def IS_CHANGED(cls,**kwargs):
         return float("nan")
-    def execute(self,model_path,layers,iterations,repeats,include_fused):
+    def execute(self,model_path,layers,iterations,repeats,include_fused,profile="sequence",bank_limit=0):
         import folder_paths
-        from .checkpoint_benchmark import run_checkpoint
-        path,report=run_checkpoint(folder_paths.get_output_directory(),model_path,layers,iterations,repeats,include_fused)
+        if profile=="sequence":
+            from comfy.utils import ProgressBar
+            from .checkpoint_sequence import run_sequence,STAGES
+            progress=ProgressBar(len(STAGES))
+            path,report=run_sequence(folder_paths.get_output_directory(),model_path,iterations,repeats,include_fused,bank_limit,progress.update_absolute)
+        elif profile=="isolated":
+            from .checkpoint_benchmark import run_checkpoint
+            path,report=run_checkpoint(folder_paths.get_output_directory(),model_path,layers,iterations,repeats,include_fused)
+        else:raise ValueError("Unknown checkpoint benchmark profile")
         return {"ui":{"text":[f"{report['status'].upper()} — upload {path}"]},"result":(str(path),report["status"])}
 
 
