@@ -149,3 +149,32 @@ def load_packed(path):
         raw = f.get_tensor("packed")
         spec.validate(raw)
         return raw, spec
+
+
+def packed_gemv_out(raw, spec, x, out, *, backend="strata"):
+    """Batched same-bank packed dot products, [T,C] -> [T,R].
+
+    Strict fused CUDA or explicit eager reference; no dense GPU bank on the
+    fused path. Caller owns output and stream lifetime. No autograd.
+    """
+    from .ops import extension_available, _overlaps
+    spec.validate(raw)
+    if (not isinstance(x, torch.Tensor) or not isinstance(out, torch.Tensor)
+            or x.ndim != 2 or x.shape[0] < 1 or x.shape[1] != spec.cols
+            or out.shape != (x.shape[0], spec.rows)):
+        raise ValueError("Invalid packed GEMV geometry")
+    for t in (x, out):
+        if (t.device != raw.device or t.dtype != torch.float32 or t.layout != torch.strided
+                or not t.is_contiguous() or t.requires_grad or t.is_neg() or t.is_conj()):
+            raise ValueError("Expected contiguous FP32 input/output on packed device")
+    if _overlaps(out, raw) or _overlaps(out, x):
+        raise ValueError("out overlaps input")
+    if backend == "native":
+        torch.mm(x, dequantize(raw, spec).t(), out=out)
+    elif backend == "strata":
+        if not raw.is_cuda or not extension_available("packed_gemv_out") or torch.cuda.get_device_capability(raw.device) != (8, 9):
+            raise RuntimeError("Packed CUDA extension unavailable; rebuild and restart")
+        torch.ops.strata_kitchen.packed_gemv_out(raw, x, out, tuple(BLOCK_BYTES).index(spec.format))
+    else:
+        raise ValueError("Unknown packed backend")
+    return out

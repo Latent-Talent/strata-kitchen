@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 
-from ..packed import BLOCK_BYTES, PackedSpec, synthetic, dequantize, save_packed, load_packed
+from ..packed import BLOCK_BYTES, PackedSpec, synthetic, dequantize, save_packed, load_packed, packed_gemv_out
 from .probe import _pending, _check_pending, _snapshot
 from .headless import _unload
 
@@ -23,7 +23,7 @@ def run_packed_probe(cycles):
         mm.throw_exception_if_processing_interrupted()
         spec = PackedSpec(fmt, 512, 2048)
         raw = synthetic(spec, 71)
-        digest = hashlib.sha256(bytes(raw.flatten().tolist())).hexdigest()
+        digest = hashlib.sha256(raw.numpy().tobytes()).hexdigest()
         with tempfile.TemporaryDirectory(prefix="strata-packed-") as tmp:
             path = Path(tmp) / "bank.safetensors"
             save_packed(path, raw, spec)
@@ -35,6 +35,7 @@ def run_packed_probe(cycles):
             loaded = loaded.clone()
         expected = dequantize(raw, spec)
         x = torch.linspace(-0.5, 0.5, spec.cols, device=device)
+        out = torch.empty(1, spec.rows, device=device)
         ref = expected.double() @ x.cpu().double()
         bound = expected.double().abs() @ x.cpu().double().abs()
 
@@ -65,7 +66,8 @@ def run_packed_probe(cycles):
                     if weight.device != device or not torch.equal(weight.cpu(), raw):
                         raise RuntimeError("Native lease changed packed bytes")
                     decoded = dequantize(weight, spec)
-                    result = decoded @ x
+                    packed_gemv_out(weight, spec, x.view(1, -1), out)
+                    result = out[0]
                     torch.testing.assert_close(decoded.cpu(), expected, rtol=0, atol=0)
                     if not torch.all((result.cpu().double() - ref).abs() <= 2e-5 * bound + 1e-5):
                         raise RuntimeError("Packed leased GEMV parity failed")
@@ -92,6 +94,6 @@ def run_packed_probe(cycles):
                       "packed_bytes": raw.nbytes, "dense_bytes": expected.nbytes,
                       "safetensors_byte_parity": True, "cycles": records, "final": final,
                       "status": "passed" if passed else "inconclusive"})
-        del x, expected, raw, loaded, model, patcher
+        del x, out, expected, raw, loaded, model, patcher
     return {"status": "passed" if all(c["status"] == "passed" for c in cases) else "inconclusive",
-            "cases": cases, "scope": "uint8 packed storage, eager decoding and native lease; no fused kernel"}
+            "cases": cases, "scope": "uint8 packed storage, fused packed GEMV and native lease; eager reference parity"}
