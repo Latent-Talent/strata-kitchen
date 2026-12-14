@@ -765,11 +765,57 @@ __global__ void dense32_kernel(const uint8_t* raw,const float* x,const uint8_t* 
         if(lane==0)out[work]=v;
     }
 }
+
+/* Reuse a packed weight row for up to TILE input rows. Keep each lane's
+ * accumulation order identical to dense32_kernel. Inspired by Strata
+ * grouped multi-entry packed dot products, without changing GGUF layout. */
+template<int F,int B,bool QUANT,int TILE>
+__global__ void dense32_tiled_kernel(const uint8_t* raw,const float* x,const uint8_t* q,float* out,
+                                     int64_t rows,int64_t cols,int64_t tokens) {
+    const int lane=threadIdx.x&31;
+    const int64_t ng=cols/32,rb=ng*B,tiles=(tokens+TILE-1)/TILE;
+    for(int64_t work=int64_t(blockIdx.x)*4+(threadIdx.x>>5);work<rows*tiles;work+=int64_t(gridDim.x)*4) {
+        const int64_t row=work%rows,t0=(work/rows)*TILE;
+        const uint8_t* p=raw+row*rb;
+        float acc[TILE]={};
+        if constexpr(QUANT) {
+            for(int64_t g=lane;g<ng;g+=32) {
+                const uint8_t* w=p+g*B;
+                int codes[8];
+                #pragma unroll
+                for(int j=0;j<8;++j)codes[j]=dense32_code4<F>(w,j*4);
+                float wd=half_at(w);
+                #pragma unroll
+                for(int z=0;z<TILE;++z)if(t0+z<tokens) {
+                    const uint8_t* y=q+((t0+z)*ng+g)*36;
+                    int dot=0;
+                    #pragma unroll
+                    for(int j=0;j<8;++j)dot=__dp4a(codes[j],int(bytes4(y+4+j*4)),dot);
+                    acc[z]+=wd*half_at(y)*dot;
+                }
+            }
+        } else {
+            for(int64_t g=0;g<ng;++g) {
+                const uint8_t* w=p+g*B;
+                const float weight=half_at(w)*dense32_code<F>(w,lane);
+                #pragma unroll
+                for(int z=0;z<TILE;++z)if(t0+z<tokens)
+                    acc[z]=fmaf(weight,x[(t0+z)*cols+g*32+lane],acc[z]);
+            }
+        }
+        #pragma unroll
+        for(int z=0;z<TILE;++z) {
+            for(int d=16;d;d>>=1)acc[z]+=__shfl_down_sync(0xffffffff,acc[z],d);
+            if(lane==0&&t0+z<tokens)out[(t0+z)*rows+row]=acc[z];
+        }
+    }
+}
+
 void dense32_out_cuda(const at::Tensor& raw,const at::Tensor& x,at::Tensor out,
-                      const c10::optional<at::Tensor>& q,int64_t fmt) {
+                      const c10::optional<at::Tensor>& q,int64_t fmt,int64_t tile) {
     const auto dev=raw.device();
     check(raw,dev,at::kByte);check(x,dev,at::kFloat);check(out,dev,at::kFloat);
-    TORCH_CHECK(fmt>=0&&fmt<=2,"Invalid dense32 format");
+    TORCH_CHECK(fmt>=0&&fmt<=2&&(tile==1||tile==2||tile==4||tile==8),"Invalid dense32 format/tile");
     TORCH_CHECK(raw.dim()==2&&x.dim()==2&&out.dim()==2,"Invalid dense32 dimensions");
     const int64_t r=raw.size(0),t=x.size(0),c=x.size(1),b=fmt==0?34:18;
     TORCH_CHECK(r>0&&t>0&&c>0&&c%32==0&&raw.size(1)==c/32*b&&out.size(0)==t&&out.size(1)==r,
@@ -784,18 +830,20 @@ void dense32_out_cuda(const at::Tensor& raw,const at::Tensor& x,at::Tensor out,
     const auto* prop=at::cuda::getDeviceProperties(raw.get_device());
     TORCH_CHECK(prop->major==8&&prop->minor==9,"SM89 required");
     const auto stream=c10::cuda::getCurrentCUDAStream(raw.get_device()).stream();
-    unsigned n=static_cast<unsigned>(std::min<int64_t>(65535,1+(out.numel()-1)/4));
-    #define D32(F,B,Q) dense32_kernel<F,B,Q><<<n,128,0,stream>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),q.has_value()?q->data_ptr<uint8_t>():nullptr,out.data_ptr<float>(),r,c,t)
+    unsigned n=static_cast<unsigned>(std::min<int64_t>(65535,1+(r*((t+tile-1)/tile)-1)/4));
+    #define ARGS raw.data_ptr<uint8_t>(),x.data_ptr<float>(),q.has_value()?q->data_ptr<uint8_t>():nullptr,out.data_ptr<float>(),r,c,t
+    #define D32(F,B,Q) if(tile==1){dense32_kernel<F,B,Q><<<n,128,0,stream>>>(ARGS);}else if(tile==2){dense32_tiled_kernel<F,B,Q,2><<<n,128,0,stream>>>(ARGS);}else if(tile==4){dense32_tiled_kernel<F,B,Q,4><<<n,128,0,stream>>>(ARGS);}else{dense32_tiled_kernel<F,B,Q,8><<<n,128,0,stream>>>(ARGS);}
     #define D32_RUN(Q) if(fmt==0){D32(0,34,Q);}else if(fmt==1){D32(1,18,Q);}else{D32(2,18,Q);}
     if(q.has_value()){D32_RUN(true)}else{D32_RUN(false)}
     #undef D32_RUN
     #undef D32
+    #undef ARGS
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 }
 TORCH_LIBRARY_FRAGMENT(strata_kitchen,m) {
-    m.def("dense32_out(Tensor raw, Tensor x, Tensor(a!) out, Tensor? q, int fmt) -> ()");
+    m.def("dense32_out(Tensor raw, Tensor x, Tensor(a!) out, Tensor? q, int fmt, int tile=1) -> ()");
     m.def("packed_gemv_out(Tensor raw, Tensor x, Tensor(a!) out, int format) -> ()");
     m.def("q81_out(Tensor x, Tensor(a!) q) -> ()");
     m.def("packed_q81_moe_out(Tensor raw, Tensor x, Tensor ids, Tensor scores, Tensor(a!) plan, Tensor(b!) mid, Tensor(c!) parts, Tensor(d!) out, Tensor(e!) xq, Tensor(f!) hq, int gu_fmt, int down_fmt, int tile, bool group32=False, int fused_subwarp=0) -> ()");

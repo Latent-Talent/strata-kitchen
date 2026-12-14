@@ -123,8 +123,9 @@ class LayerSlab(torch.nn.Module):
 
 class SlabView:
     """Request-local view of the current native lease; never store on model."""
-    def __init__(self,slab,raw,mode):
+    def __init__(self,slab,raw,mode,dense_tile=1):
         self.slab,self.raw,self.mode=slab,raw.reshape(-1),mode
+        self.dense_tile=dense_tile
     def plain(self,name):
         e=self.slab.entries[name]
         if e.fmt not in ("F32","BF16"):raise ValueError("Expected plain tensor "+name)
@@ -143,7 +144,9 @@ class SlabView:
         if self.mode=="all_q81" or (self.mode in ("fast","group32","fused8","fused16") and (e.shape[1]>=65536 or (len(a)>=4 and e.size>=8*MIB))):
             q=torch.empty(len(a),e.shape[0]//32*36,dtype=torch.uint8,device=a.device)
             q81_out(a,q)
-        dense_out(raw,a,out,e.fmt,q)
+        if self.dense_tile>1 and len(a)>1:
+            torch.ops.strata_kitchen.dense32_out(raw,a,out,q,("Q8_0","Q4_0","IQ4_NL").index(e.fmt),self.dense_tile)
+        else:dense_out(raw,a,out,e.fmt,q)
         return out.reshape(*x.shape[:-1],e.shape[1])
     def expert(self,x,ids,scores):
         spec=self.slab.spec
@@ -178,6 +181,8 @@ class Qwen4TextModel(torch.nn.Module):
         self.compute_device=device
         self.mode=mode
         self.gdn_mode="step"
+        self.dense_tile=1
+        self.fused_gdn=False
         self.attention_mode="repeat"
         self.profile_callback=None
         if ckpt.architecture!="qwen4exp" or ckpt.nextn_predict_layers!=1:raise ValueError("Expected qwen4exp with one MTP block")
@@ -201,7 +206,9 @@ class Qwen4TextModel(torch.nn.Module):
         self.ple_dilation=int(get("ple.ngram_size"))
         if self.h!=2048 or self.hc!=4 or self.ds!=128 or self.hv%self.hk or self.eps<=0 or self.qsa_budget<8:
             raise ValueError("Unsupported Qwen4 geometry")
-        self.max_context=min(self.qsa_budget,512,4096//self.k)
+        self.max_batch=min(512,4096//self.k)
+        # Context capacity is distinct from routed workspace width.
+        self.max_context=min(self.qsa_budget,2048)
         if self.max_context<8:raise ValueError("Insufficient short-context capacity")
         self.vocab=int(ckpt.tensors["token_embd.weight"].shape[1])
         self.table=PhysicalRows(ckpt.tensors["per_layer_token_embd.weight"])
@@ -318,11 +325,20 @@ class Qwen4TextModel(torch.nn.Module):
         gate=F.softplus(alpha+v.plain("ssm_dt.bias"))*v.plain("ssm_a")
         w=v.plain("ssm_conv1d.weight")
         self._trace_conv(state,"conv",i,qkv,w,1)
-        conv,state.conv[i]=causal_conv(qkv,w,state.conv.get(i))
-        q,k,val=F.silu(conv).split((self.hk*self.ds,self.hk*self.ds,self.hv*self.ds),dim=-1)
-        q=q.reshape(t,self.hk,self.ds);k=k.reshape_as(q);val=val.reshape(t,self.hv,self.ds)
-        q=q*torch.rsqrt(q.square().sum(-1,keepdim=True)+self.eps)
-        k=k*torch.rsqrt(k.square().sum(-1,keepdim=True)+self.eps)
+        if self.fused_gdn:
+            hist=state.conv.get(i)
+            width=w.shape[-1]-1
+            if hist is None:hist=x.new_zeros(width,qkv.shape[-1])
+            q=x.new_empty(t,self.hk,self.ds);k=torch.empty_like(q);val=x.new_empty(t,self.hv,self.ds)
+            torch.ops.strata_kitchen.gdn_prepare_out(qkv.contiguous(),w.contiguous(),hist.contiguous(),q,k,val,self.eps)
+            joined=torch.cat((hist,qkv),0)
+            state.conv[i]=joined[-width:].clone() if width else joined[:0].clone()
+        else:
+            conv,state.conv[i]=causal_conv(qkv,w,state.conv.get(i))
+            q,k,val=F.silu(conv).split((self.hk*self.ds,self.hk*self.ds,self.hv*self.ds),dim=-1)
+            q=q.reshape(t,self.hk,self.ds);k=k.reshape_as(q);val=val.reshape(t,self.hv,self.ds)
+            q=q*torch.rsqrt(q.square().sum(-1,keepdim=True)+self.eps)
+            k=k*torch.rsqrt(k.square().sum(-1,keepdim=True)+self.eps)
         if i not in state.delta:state.delta[i]=x.new_zeros(self.ds,self.hv,self.ds)
         out=torch.empty_like(val)
         if self.gdn_mode=="window" or state.trace is not None:
@@ -334,7 +350,11 @@ class Qwen4TextModel(torch.nn.Module):
             for j in range(t):
                 gdn_step_out(state.delta[i],q[j].contiguous(),k[j].contiguous(),val[j].contiguous(),
                              gate[j].contiguous(),beta[j].contiguous(),out[j],pairing="tiled",backend="strata")
-        out=rms(out,v.plain("ssm_norm.weight"),self.eps)*z.sigmoid()
+        if self.fused_gdn:
+            finished=torch.empty_like(out)
+            torch.ops.strata_kitchen.gdn_finish_out(out,z.contiguous(),v.plain("ssm_norm.weight").contiguous(),finished,self.eps)
+            out=finished
+        else:out=rms(out,v.plain("ssm_norm.weight"),self.eps)*z.sigmoid()
         return v.linear("ssm_out.weight",out.flatten(1))
     def attention(self,v,x,state,i,positions):
         t=len(x)
@@ -377,7 +397,7 @@ class Qwen4TextModel(torch.nn.Module):
         with ops.CastBiasWeightContext(slab.bank,input=None,dtype=torch.uint8,device=h.device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
             if bias is not None or raw.device!=h.device:raise RuntimeError("Invalid layer slab lease")
             self._mark("lease_acquired")
-            v=SlabView(slab,raw,self.mode)
+            v=SlabView(slab,raw,self.mode,self.dense_tile)
             if ple is not None:
                 h=self.ple(v,h,ple,state,i)
                 self._mark("ple_done")
@@ -398,17 +418,17 @@ class Qwen4TextModel(torch.nn.Module):
         slab=self.blocks[-1] if mtp else self.head
         with ops.CastBiasWeightContext(slab.bank,input=None,dtype=torch.uint8,device=h.device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
             if bias is not None or raw.device!=h.device:raise RuntimeError("Invalid output mixer lease")
-            v=SlabView(slab,raw,self.mode)
+            v=SlabView(slab,raw,self.mode,self.dense_tile)
             x,_=self.mix(v,h,"nextn.hc_head" if mtp else "output_hc",output=True)
             if not mtp:out=v.linear("output.weight",x)
             del v,raw
         if mtp:
             with ops.CastBiasWeightContext(self.head.bank,input=None,dtype=torch.uint8,device=h.device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
                 if bias is not None or raw.device!=h.device:raise RuntimeError("Invalid shared output lease")
-                v=SlabView(self.head,raw,self.mode);out=v.linear("output.weight",x);del v,raw
+                v=SlabView(self.head,raw,self.mode,self.dense_tile);out=v.linear("output.weight",x);del v,raw
         return out
     def forward(self,tokens,state,check=lambda:None,all_logits=False,on_layer=None):
-        if not state.valid or not tokens or state.position+len(tokens)>self.max_context or any(t<0 or t>=self.vocab for t in tokens):raise ValueError("Invalid request or short-context limit")
+        if not state.valid or not tokens or len(tokens)>self.max_batch or state.position+len(tokens)>self.max_context or any(t<0 or t>=self.vocab for t in tokens):raise ValueError("Invalid request or short-context limit")
         # Invalidate until the whole operation commits; never reuse state on failure.
         state.valid=False
         self._mark("embedding_begin")
@@ -435,7 +455,7 @@ class Qwen4TextModel(torch.nn.Module):
         pos=torch.arange(state.position,state.position+len(tokens),device=e.device)
         with ops.CastBiasWeightContext(slab.bank,input=None,dtype=torch.uint8,device=e.device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
             if bias is not None or raw.device!=e.device:raise RuntimeError("Invalid MTP input lease")
-            v=SlabView(slab,raw,self.mode)
+            v=SlabView(slab,raw,self.mode,self.dense_tile)
             hn=rms(previous_hidden.flatten(1),v.plain("nextn.hnorm.weight"),self.eps).reshape_as(previous_hidden)
             en=rms(e,v.plain("nextn.enorm.weight"),self.eps)[:,None,:].expand_as(hn)
             h=v.linear("nextn.eh_proj.weight",torch.cat((en,hn),dim=-1))

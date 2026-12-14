@@ -184,13 +184,86 @@ void gdn_window_cuda(at::Tensor state,const at::Tensor& q,const at::Tensor& k,
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+
+/* Convolution, SiLU and Q/K L2 normalization in one CTA per 128
+ * channels. History is passed explicitly; write new history in Python
+ * from the input prefix so speculative commit remains request-owned. */
+__device__ __forceinline__ float block_sum_128(float a,float* scratch) {
+    int lane=threadIdx.x&31,warp=threadIdx.x>>5;
+    a=warp_sum(a);
+    if(lane==0)scratch[warp]=a;
+    __syncthreads();
+    float result=scratch[0]+scratch[1]+scratch[2]+scratch[3];
+    __syncthreads();
+    return result;
+}
+__global__ void gdn_prepare_kernel(const float* x,const float* w,const float* hist,
+                                    float* q,float* k,float* v,int t,int hk,int hv,int width,float eps) {
+    int row=blockIdx.x,head=blockIdx.y,lane=threadIdx.x;
+    int C=(2*hk+hv)*S,c=head*S+lane;
+    float z=0.f;
+    for(int j=0;j<width;++j) {
+        int pos=row+j-(width-1);
+        float a=pos<0?hist[(pos+width-1)*C+c]:x[pos*C+c];
+        // Keep multiply and add separate, matching eager causal_conv.
+        z=__fadd_rn(z,__fmul_rn(a,w[c*width+j]));
+    }
+    z=z/(1.f+expf(-z));
+    if(head<2*hk) {
+        __shared__ float scratch[4];
+        z*=rsqrtf(block_sum_128(z*z,scratch)+eps);
+        if(head<hk)q[(row*hk+head)*S+lane]=z;
+        else k[(row*hk+head-hk)*S+lane]=z;
+    } else v[(row*hv+head-2*hk)*S+lane]=z;
+}
+__global__ void gdn_finish_kernel(const float* x,const float* z,const float* w,float* out,int hv,float eps) {
+    int row=blockIdx.x,head=blockIdx.y,lane=threadIdx.x;
+    int i=(row*hv+head)*S+lane;
+    float a=x[i];
+    __shared__ float scratch[4];
+    float mean=block_sum_128(a*a,scratch)/S;
+    out[i]=a*rsqrtf(mean+eps)*w[lane]/(1.f+expf(-z[i]));
+}
+void gdn_prepare_cuda(const at::Tensor& x,const at::Tensor& w,const at::Tensor& hist,
+                      at::Tensor q,at::Tensor k,at::Tensor v,double eps) {
+    auto dev=x.device();
+    check(x,dev);check(w,dev);check(hist,dev);check(q,dev);check(k,dev);check(v,dev);
+    TORCH_CHECK(q.dim()==3&&k.sizes()==q.sizes()&&q.size(2)==S&&v.dim()==3&&v.size(2)==S,"Invalid GDN prepare shape");
+    int64_t t=q.size(0),hk=q.size(1),hv=v.size(1),C=(2*hk+hv)*S;
+    TORCH_CHECK(t>=1&&t<=512&&hk>=1&&hv>=hk&&hv<=1024&&hv%hk==0&&v.size(0)==t&&x.dim()==2&&x.size(0)==t&&x.size(1)==C,"Invalid GDN prepare input");
+    TORCH_CHECK(w.dim()==2&&w.size(0)==C&&w.size(1)>=1&&w.size(1)<=16&&hist.dim()==2&&hist.size(0)==w.size(1)-1&&hist.size(1)==C&&eps>0,"Invalid GDN convolution");
+    TORCH_CHECK(!overlaps(q,k)&&!overlaps(q,v)&&!overlaps(k,v),"GDN prepare output alias");
+    for(const auto* a:{&x,&w,&hist})TORCH_CHECK(!overlaps(q,*a)&&!overlaps(k,*a)&&!overlaps(v,*a),"GDN prepare input alias");
+    c10::cuda::CUDAGuard guard(dev);
+    auto* prop=at::cuda::getDeviceProperties(x.get_device());
+    TORCH_CHECK(prop->major==8&&prop->minor==9,"SM89 required");
+    auto stream=c10::cuda::getCurrentCUDAStream(x.get_device());
+    gdn_prepare_kernel<<<dim3(t,2*hk+hv),128,0,stream.stream()>>>(x.data_ptr<float>(),w.data_ptr<float>(),hist.data_ptr<float>(),q.data_ptr<float>(),k.data_ptr<float>(),v.data_ptr<float>(),int(t),int(hk),int(hv),int(w.size(1)),float(eps));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+void gdn_finish_cuda(const at::Tensor& x,const at::Tensor& z,const at::Tensor& w,at::Tensor out,double eps) {
+    auto dev=x.device();check(x,dev);check(z,dev);check(w,dev);check(out,dev);
+    TORCH_CHECK(x.dim()==3&&x.size(0)>=1&&x.size(0)<=512&&x.size(1)>=1&&x.size(1)<=1024&&x.size(2)==S&&z.sizes()==x.sizes()&&out.sizes()==x.sizes()&&w.dim()==1&&w.size(0)==S&&eps>0,"Invalid GDN finish shape");
+    TORCH_CHECK(!overlaps(out,x)&&!overlaps(out,z)&&!overlaps(out,w),"GDN finish output alias");
+    c10::cuda::CUDAGuard guard(dev);
+    auto* prop=at::cuda::getDeviceProperties(x.get_device());
+    TORCH_CHECK(prop->major==8&&prop->minor==9,"SM89 required");
+    auto stream=c10::cuda::getCurrentCUDAStream(x.get_device());
+    gdn_finish_kernel<<<dim3(x.size(0),x.size(1)),128,0,stream.stream()>>>(x.data_ptr<float>(),z.data_ptr<float>(),w.data_ptr<float>(),out.data_ptr<float>(),int(x.size(1)),float(eps));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(strata_kitchen, m) {
     m.def("gdn_window_out(Tensor(a!) state, Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(b!) out, Tensor(c!) trace, bool grouped, bool head_major) -> ()");
+    m.def("gdn_prepare_out(Tensor x, Tensor w, Tensor hist, Tensor(a!) q, Tensor(b!) k, Tensor(c!) v, float eps) -> ()");
+    m.def("gdn_finish_out(Tensor x, Tensor z, Tensor w, Tensor(a!) out, float eps) -> ()");
     m.def("gdn_step_out(Tensor(a!) state, Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(b!) out, bool grouped, bool head_major) -> ()");
 }
 TORCH_LIBRARY_IMPL(strata_kitchen, CUDA, m) {
     m.impl("gdn_step_out", &gdn_step_cuda);
+    m.impl("gdn_prepare_out", &gdn_prepare_cuda);
+    m.impl("gdn_finish_out", &gdn_finish_cuda);
     m.impl("gdn_window_out", &gdn_window_cuda);
 }
