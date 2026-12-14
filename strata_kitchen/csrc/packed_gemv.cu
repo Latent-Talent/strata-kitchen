@@ -86,7 +86,7 @@ __device__ __forceinline__ float half_at(const uint8_t* p) {
     return __half2float(__ushort_as_half(bits));
 }
 
-template<int F> __device__ __forceinline__ float weight_at(const uint8_t* p, int g, int j) {
+template<int F> __device__ __forceinline__ float weight_at(const uint8_t* p, int g, int j, const uint32_t* grid=nullptr, const int8_t* lut=nullptr) {
     const float d = half_at(p);
     if constexpr (F == 0) {
         const uint8_t* s = p + 4;
@@ -98,10 +98,10 @@ template<int F> __device__ __forceinline__ float weight_at(const uint8_t* p, int
         const unsigned high = p[2] | (unsigned(p[3]) << 8);
         const int scale = ((p[4 + g/2] >> (4*(g&1))) & 15) | (((high >> (2*g)) & 3) << 4);
         const int q = (p[8 + g*16 + (j&15)] >> (4*(j/16))) & 15;
-        return (d * (scale - 32)) * iq4[q];
+        return (d * (scale - 32)) * (lut ? lut[q] : iq4[q]);
     } else {
         const unsigned index = p[2 + g*8 + j/4] | (((p[66+g] >> (j/4)) & 1) << 8);
-        const int magnitude = (iq3[index] >> (8*(j&3))) & 255;
+        const int magnitude = ((grid ? grid[index] : iq3[index]) >> (8*(j&3))) & 255;
         const int sign = ((p[74+g*4+j/8] >> (j&7)) & 1) ? -1 : 1;
         const int scale = (p[106+g/2] >> (4*(g&1))) & 15;
         return (d * (1 + 2*scale)) * (magnitude * sign);
@@ -168,10 +168,176 @@ void packed_gemv_out_cuda(const at::Tensor& raw, const at::Tensor& x,
     else gemv<2,110><<<blocks,128,0,stream.stream()>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),out.data_ptr<float>(),rows,cols,tokens);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+/* Grouping follows Strata NativeExpertLayout and native_gu_multi_kernel:
+ * [gate|up|down], compact active groups and entry indices, up to four
+ * entries reuse each decoded weight. Unlike upstream, this first variant
+ * uses FP32 activations, not the Q8_1 integer-dot contract.
+ * Group IDs are expert indices into one leased tensor, not persistent pointers.
+ */
+__global__ void build_groups(const int64_t* ids,int32_t* plan,int e,int n) {
+    __shared__ int counts[256], offsets[256];
+    int expert=threadIdx.x;
+    int count=0;
+    if(expert<e) {
+        for(int i=0;i<n;++i) count+=(ids[i]==expert);
+        counts[expert]=count;
+    }
+    __syncthreads();
+    int32_t* group=plan+1;
+    int32_t* starts=group+e;
+    int32_t* entries=starts+e+1;
+    if(expert==0) {
+        int ng=0,off=0;
+        for(int i=0;i<e;++i) {
+            offsets[i]=off;
+            if(counts[i]) {group[ng]=i;starts[ng++]=off;off+=counts[i];}
+        }
+        starts[ng]=off;
+        plan[0]=ng;
+    }
+    __syncthreads();
+    if(expert<e && count) {
+        int off=offsets[expert];
+        for(int i=0;i<n;++i) if(ids[i]==expert) entries[off++]=i;
+    }
+}
+
+template<int F,int B,int TILE,bool GU>
+__global__ void grouped_projection(const uint8_t* raw,const float* x,const int32_t* plan,
+                                    float* dst,int e,int k,int64_t h,int64_t f,
+                                    int64_t stride,int64_t down_off) {
+    const int group_id=blockIdx.y;
+    if(group_id>=plan[0]) return;  // block uniform
+    __shared__ uint32_t shared_grid[512];
+    __shared__ int8_t shared_lut[16];
+    if constexpr(F==2) {
+        for(int i=threadIdx.x;i<512;i+=blockDim.x) shared_grid[i]=iq3[i];
+    }
+    if constexpr(F==1) {
+        if(threadIdx.x<16) shared_lut[threadIdx.x]=iq4[threadIdx.x];
+    }
+    __syncthreads();
+    const int lane=threadIdx.x&31;
+    const int64_t row=int64_t(blockIdx.x)*4+(threadIdx.x>>5);
+    const int64_t nrows=GU?f:h,cols=GU?h:f;
+    if(row>=nrows) return;  // complete warp
+    const int32_t* groups=plan+1;
+    const int32_t* starts=groups+e;
+    const int32_t* entries=starts+e+1;
+    const uint8_t* blob=raw+int64_t(groups[group_id])*stride;
+    const int64_t rb=cols/256*B;
+    const uint8_t* wr=blob+(GU?0:down_off)+row*rb;
+    const uint8_t* ur=GU?blob+(f+row)*rb:nullptr;
+    for(int first=starts[group_id];first<starts[group_id+1];first+=TILE) {
+        const int n=min(TILE,starts[group_id+1]-first);
+        int ent[TILE]={};
+        const float* a[TILE]={};
+        float s[TILE]={},u[TILE]={};
+        #pragma unroll
+        for(int j=0;j<TILE;++j) if(j<n) {
+            ent[j]=entries[first+j];
+            a[j]=x+int64_t(GU?ent[j]/k:ent[j])*cols;
+        }
+        for(int64_t b=0;b<cols/256;++b) {
+            #pragma unroll
+            for(int g=0;g<8;++g) {
+                const float w=weight_at<F>(wr+b*B,g,lane,shared_grid,shared_lut);
+                float up=0;
+                if constexpr(GU) up=weight_at<F>(ur+b*B,g,lane,shared_grid,shared_lut);
+                const int64_t i=b*256+g*32+lane;
+                #pragma unroll
+                for(int j=0;j<TILE;++j) if(j<n) {
+                    const float v=a[j][i];
+                    s[j]=fmaf(w,v,s[j]);
+                    if constexpr(GU) u[j]=fmaf(up,v,u[j]);
+                }
+            }
+        }
+        #pragma unroll
+        for(int j=0;j<TILE;++j) if(j<n) {
+            #pragma unroll
+            for(int d=16;d>0;d>>=1) {
+                s[j]+=__shfl_down_sync(0xffffffff,s[j],d);
+                if constexpr(GU) u[j]+=__shfl_down_sync(0xffffffff,u[j],d);
+            }
+            if(lane==0) {
+                float v=s[j];
+                if constexpr(GU) v=(v/(1.0f+expf(-v)))*u[j];
+                dst[int64_t(ent[j])*nrows+row]=v;
+            }
+        }
+    }
+}
+__global__ void grouped_reduce(const float* parts,const float* scores,const int64_t* ids,
+                               float* out,int e,int64_t t,int k,int64_t h) {
+    for(int64_t w=int64_t(blockIdx.x)*blockDim.x+threadIdx.x;w<t*h;w+=int64_t(gridDim.x)*blockDim.x) {
+        const int64_t token=w/h,row=w%h,base=token*k;
+        float v=0;
+        for(int j=0;j<k;++j) {
+            // Invalid route IDs cannot be used as addresses, and their
+            // intermediate slots are not initialized by the grouped kernels.
+            if(ids[base+j]<0 || ids[base+j]>=e) {v=__int_as_float(0x7fc00000);break;}
+            const float p=parts[(base+j)*h+row],s=scores[base+j];
+            v=j==0?p*s:fmaf(p,s,v);
+        }
+        out[w]=v;
+    }
+}
+
+void packed_grouped_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at::Tensor& ids,
+                        const at::Tensor& scores,at::Tensor plan,at::Tensor mid,at::Tensor parts,at::Tensor out,
+                        int64_t gu_fmt,int64_t down_fmt,int64_t tile) {
+    const auto dev=raw.device();
+    check(raw,dev,at::kByte);check(x,dev,at::kFloat);check(ids,dev,at::kLong);
+    check(scores,dev,at::kFloat);check(plan,dev,at::kInt);check(mid,dev,at::kFloat);
+    check(parts,dev,at::kFloat);check(out,dev,at::kFloat);
+    TORCH_CHECK(gu_fmt>=0&&gu_fmt<=2&&down_fmt>=0&&down_fmt<=2&&(tile==1||tile==4),"Invalid packed formats or tile");
+    TORCH_CHECK(raw.dim()==2&&x.dim()==2&&ids.dim()==2&&scores.dim()==2&&plan.dim()==1&&mid.dim()==3&&parts.dim()==3&&out.dim()==2,
+                "Invalid routed dimensions");
+    const int64_t e=raw.size(0),t=x.size(0),h=x.size(1),k=ids.size(1),f=mid.size(2);
+    TORCH_CHECK(e>0&&e<=256&&t>0&&t<=4096&&k>0&&k<=15&&t*k<=4096&&
+                h>0&&h<=65536&&h%256==0&&f>0&&f<=65536&&f%256==0&&ids.size(0)==t&&
+                scores.sizes()==ids.sizes()&&plan.numel()==2*e+2+t*k&&mid.size(0)==t&&mid.size(1)==k&&
+                parts.size(0)==t&&parts.size(1)==k&&parts.size(2)==h&&out.size(0)==t&&out.size(1)==h,
+                "Invalid routed geometry");
+    const int64_t gb=gu_fmt==0?144:gu_fmt==1?136:110,db=down_fmt==0?144:down_fmt==1?136:110;
+    const int64_t off=2*f*(h/256)*gb,stride=off+h*(f/256)*db;
+    TORCH_CHECK(raw.size(1)==stride,"Invalid packed expert stride");
+    const at::Tensor writes[]={plan,mid,parts,out};
+    const at::Tensor reads[]={raw,x,ids,scores};
+    for(int i=0;i<4;++i) {
+        for(const auto& in:reads) TORCH_CHECK(!overlaps(writes[i],in),"Writable tensor overlaps input");
+        for(int j=i+1;j<4;++j) TORCH_CHECK(!overlaps(writes[i],writes[j]),"Writable tensors overlap");
+    }
+    const c10::cuda::CUDAGuard guard(dev);
+    const auto* prop=at::cuda::getDeviceProperties(raw.get_device());
+    TORCH_CHECK(prop->major==8&&prop->minor==9,"SM89 required");
+    const auto stream=c10::cuda::getCurrentCUDAStream(raw.get_device()).stream();
+    const unsigned cap=static_cast<unsigned>(std::min(e,t*k));
+    const dim3 ggrid(static_cast<unsigned>((f+3)/4),cap),dgrid(static_cast<unsigned>((h+3)/4),cap);
+    build_groups<<<1,256,0,stream>>>(ids.data_ptr<int64_t>(),plan.data_ptr<int32_t>(),int(e),int(t*k));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    #define GU(F,B,TILE) grouped_projection<F,B,TILE,true><<<ggrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off)
+    #define DOWN(F,B,TILE) grouped_projection<F,B,TILE,false><<<dgrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),mid.data_ptr<float>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off)
+    #define RUN(TILE) if(gu_fmt==0) {GU(0,144,TILE);} else if(gu_fmt==1) {GU(1,136,TILE);} else {GU(2,110,TILE);} \
+        C10_CUDA_KERNEL_LAUNCH_CHECK(); \
+        if(down_fmt==0) {DOWN(0,144,TILE);} else if(down_fmt==1) {DOWN(1,136,TILE);} else {DOWN(2,110,TILE);}
+    if(tile==1) {RUN(1)} else {RUN(4)}
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    #undef RUN
+    #undef GU
+    #undef DOWN
+    const unsigned rb=static_cast<unsigned>(std::min<int64_t>(65535,1+(out.numel()-1)/256));
+    grouped_reduce<<<rb,256,0,stream>>>(parts.data_ptr<float>(),scores.data_ptr<float>(),ids.data_ptr<int64_t>(),out.data_ptr<float>(),int(e),t,int(k),h);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }
 TORCH_LIBRARY_FRAGMENT(strata_kitchen,m) {
     m.def("packed_gemv_out(Tensor raw, Tensor x, Tensor(a!) out, int format) -> ()");
+    m.def("packed_grouped_moe_out(Tensor raw, Tensor x, Tensor ids, Tensor scores, Tensor(a!) plan, Tensor(b!) mid, Tensor(c!) parts, Tensor(d!) out, int gu_fmt, int down_fmt, int tile) -> ()");
 }
 TORCH_LIBRARY_IMPL(strata_kitchen,CUDA,m) {
     m.impl("packed_gemv_out",&packed_gemv_out_cuda);
+    m.impl("packed_grouped_moe_out",&packed_grouped_moe_out_cuda);
 }
