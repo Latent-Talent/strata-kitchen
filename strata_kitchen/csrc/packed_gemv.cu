@@ -99,6 +99,9 @@ template<int F> __device__ __forceinline__ float weight_at(const uint8_t* p, int
         const int scale = ((p[4 + g/2] >> (4*(g&1))) & 15) | (((high >> (2*g)) & 3) << 4);
         const int q = (p[8 + g*16 + (j&15)] >> (4*(j/16))) & 15;
         return (d * (scale - 32)) * (lut ? lut[q] : iq4[q]);
+    } else if constexpr (F == 3) {
+        const uint8_t* q=p+18*g;
+        return half_at(q)*(int((q[2+(j&15)]>>(4*(j/16)))&15)-8);
     } else {
         const unsigned index = p[2 + g*8 + j/4] | (((p[66+g] >> (j/4)) & 1) << 8);
         const int magnitude = ((grid ? grid[index] : iq3[index]) >> (8*(j&3))) & 255;
@@ -150,10 +153,10 @@ void packed_gemv_out_cuda(const at::Tensor& raw, const at::Tensor& x,
                           at::Tensor out, int64_t format) {
     const auto dev = raw.device();
     check(raw,dev,at::kByte); check(x,dev,at::kFloat); check(out,dev,at::kFloat);
-    TORCH_CHECK(format>=0 && format<=2, "Invalid packed format");
+    TORCH_CHECK(format>=0 && format<=3, "Invalid packed format");
     TORCH_CHECK(raw.dim()==2 && x.dim()==2 && out.dim()==2, "Invalid packed GEMV dimensions");
     const int64_t rows=raw.size(0), tokens=x.size(0), cols=x.size(1);
-    const int64_t bytes = format==0 ? 144 : format==1 ? 136 : 110;
+    const int64_t bytes = format==0 ? 144 : format==1 ? 136 : format==2 ? 110 : 144;
     TORCH_CHECK(rows>0 && tokens>0 && cols>0 && cols%256==0 &&
                 raw.size(1)==cols/256*bytes && out.size(0)==tokens && out.size(1)==rows,
                 "Invalid packed GEMV geometry");
@@ -165,7 +168,8 @@ void packed_gemv_out_cuda(const at::Tensor& raw, const at::Tensor& x,
     unsigned blocks=static_cast<unsigned>(std::min<int64_t>(65535,1+(out.numel()-1)/4));
     if (format==0) gemv<0,144><<<blocks,128,0,stream.stream()>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),out.data_ptr<float>(),rows,cols,tokens);
     else if (format==1) gemv<1,136><<<blocks,128,0,stream.stream()>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),out.data_ptr<float>(),rows,cols,tokens);
-    else gemv<2,110><<<blocks,128,0,stream.stream()>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),out.data_ptr<float>(),rows,cols,tokens);
+    else if (format==2) gemv<2,110><<<blocks,128,0,stream.stream()>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),out.data_ptr<float>(),rows,cols,tokens);
+    else gemv<3,144><<<blocks,128,0,stream.stream()>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),out.data_ptr<float>(),rows,cols,tokens);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 /* Grouping follows Strata NativeExpertLayout and native_gu_multi_kernel:
@@ -299,7 +303,7 @@ void packed_grouped_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const
     check(raw,dev,at::kByte);check(x,dev,at::kFloat);check(ids,dev,at::kLong);
     check(scores,dev,at::kFloat);check(plan,dev,at::kInt);check(mid,dev,at::kFloat);
     check(parts,dev,at::kFloat);check(out,dev,at::kFloat);
-    TORCH_CHECK(gu_fmt>=0&&gu_fmt<=2&&down_fmt>=0&&down_fmt<=2&&(tile==1||tile==4),"Invalid packed formats or tile");
+    TORCH_CHECK(gu_fmt>=0&&gu_fmt<=3&&down_fmt>=0&&down_fmt<=3&&(tile==1||tile==4),"Invalid packed formats or tile");
     TORCH_CHECK(raw.dim()==2&&x.dim()==2&&ids.dim()==2&&scores.dim()==2&&plan.dim()==1&&mid.dim()==3&&parts.dim()==3&&out.dim()==2,
                 "Invalid routed dimensions");
     const int64_t e=raw.size(0),t=x.size(0),h=x.size(1),k=ids.size(1),f=mid.size(2);
@@ -308,7 +312,7 @@ void packed_grouped_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const
                 scores.sizes()==ids.sizes()&&plan.numel()==2*e+2+t*k&&mid.size(0)==t&&mid.size(1)==k&&
                 parts.size(0)==t&&parts.size(1)==k&&parts.size(2)==h&&out.size(0)==t&&out.size(1)==h,
                 "Invalid routed geometry");
-    const int64_t gb=gu_fmt==0?144:gu_fmt==1?136:110,db=down_fmt==0?144:down_fmt==1?136:110;
+    const int64_t gb=gu_fmt==0?144:gu_fmt==1?136:gu_fmt==2?110:144,db=down_fmt==0?144:down_fmt==1?136:down_fmt==2?110:144;
     const int64_t off=2*f*(h/256)*gb,stride=off+h*(f/256)*db;
     TORCH_CHECK(raw.size(1)==stride,"Invalid packed expert stride");
     const at::Tensor writes[]={plan,mid,parts,out};
@@ -327,9 +331,9 @@ void packed_grouped_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     #define GU(F,B,TILE) grouped_projection<F,B,TILE,true><<<ggrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off)
     #define DOWN(F,B,TILE) grouped_projection<F,B,TILE,false><<<dgrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),mid.data_ptr<float>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off)
-    #define RUN(TILE) if(gu_fmt==0) {GU(0,144,TILE);} else if(gu_fmt==1) {GU(1,136,TILE);} else {GU(2,110,TILE);} \
+    #define RUN(TILE) if(gu_fmt==0) {GU(0,144,TILE);} else if(gu_fmt==1) {GU(1,136,TILE);} else if(gu_fmt==2) {GU(2,110,TILE);} else {GU(3,144,TILE);} \
         C10_CUDA_KERNEL_LAUNCH_CHECK(); \
-        if(down_fmt==0) {DOWN(0,144,TILE);} else if(down_fmt==1) {DOWN(1,136,TILE);} else {DOWN(2,110,TILE);}
+        if(down_fmt==0) {DOWN(0,144,TILE);} else if(down_fmt==1) {DOWN(1,136,TILE);} else if(down_fmt==2) {DOWN(2,110,TILE);} else {DOWN(3,144,TILE);}
     if(tile==1) {RUN(1)} else {RUN(4)}
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     #undef RUN
@@ -412,6 +416,11 @@ template<int F> __device__ __forceinline__ Dot4 dot4(const uint8_t* p,int g,int 
         #pragma unroll
         for(int k=0;k<4;++k) c|=uint32_t(uint8_t(lut[(codes>>(8*k))&15]))<<(8*k);
         d*=scale-32;
+    } else if constexpr(F==3) {
+        const uint8_t* q=p+18*g;
+        uint32_t codes=(bytes4(q+2+(j&15))>>(4*(j/16)))&0x0f0f0f0f;
+        c=__vsub4(codes,0x08080808u);
+        d=half_at(q);
     } else {
         int ix=p[2+g*8+j/4]|(((p[66+g]>>(j/4))&1)<<8);
         uint32_t mag=grid[ix];
@@ -450,6 +459,8 @@ template<int F> __device__ __forceinline__ GroupScale group_scale(const uint8_t*
         int high=p[2]|(int(p[3])<<8);
         int scale=((p[4+g/2]>>(4*(g&1)))&15)|(((high>>(2*g))&3)<<4);
         d*=scale-32;
+    } else if constexpr(F==3) {
+        d=half_at(p+18*g);
     } else {
         d*=1+2*((p[106+g/2]>>(4*(g&1)))&15);
     }
@@ -469,6 +480,10 @@ template<int F> __device__ __forceinline__ int group_code4(const uint8_t* p,int 
         return int((bytes4(p+16+(g/2)*32+j)>>(4*(g&1)))&0x0f0f0f0f);
     } else if constexpr(F==1) {
         return iq4_perm((bytes4(p+8+g*16+(j&15))>>(4*(j/16)))&0x0f0f0f0f);
+    } else if constexpr(F==3) {
+        const uint8_t* q=p+18*g;
+        uint32_t codes=(bytes4(q+2+(j&15))>>(4*(j/16)))&0x0f0f0f0f;
+        return int(__vsub4(codes,0x08080808u));
     } else {
         const int ix=p[2+g*8+j/4]|(((p[66+g]>>(j/4))&1)<<8);
         const int mag=int(grid[ix]);
@@ -652,7 +667,7 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
     check(raw,dev,at::kByte);check(x,dev,at::kFloat);check(ids,dev,at::kLong);
     check(scores,dev,at::kFloat);check(plan,dev,at::kInt);check(mid,dev,at::kFloat);
     check(parts,dev,at::kFloat);check(out,dev,at::kFloat);check(xq,dev,at::kByte);check(hq,dev,at::kByte);
-    TORCH_CHECK(gu_fmt>=0&&gu_fmt<=2&&down_fmt>=0&&down_fmt<=2&&(tile==1||tile==4),"Invalid packed formats or tile");
+    TORCH_CHECK(gu_fmt>=0&&gu_fmt<=3&&down_fmt>=0&&down_fmt<=3&&(tile==1||tile==4),"Invalid packed formats or tile");
     TORCH_CHECK((fused_subwarp==0||fused_subwarp==8||fused_subwarp==16)&&(!fused_subwarp||group32),"Fused quantization requires group32 and subwarp 8 or 16");
     TORCH_CHECK(raw.dim()==2&&x.dim()==2&&ids.dim()==2&&scores.dim()==2&&plan.dim()==1&&mid.dim()==3&&parts.dim()==3&&out.dim()==2,
                 "Invalid routed dimensions");
@@ -662,7 +677,7 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
                 scores.sizes()==ids.sizes()&&plan.numel()==2*e+2+t*k&&mid.size(0)==t&&mid.size(1)==k&&
                 parts.size(0)==t&&parts.size(1)==k&&parts.size(2)==h&&out.size(0)==t&&out.size(1)==h,
                 "Invalid routed geometry");
-    const int64_t gb=gu_fmt==0?144:gu_fmt==1?136:110,db=down_fmt==0?144:down_fmt==1?136:110;
+    const int64_t gb=gu_fmt==0?144:gu_fmt==1?136:gu_fmt==2?110:144,db=down_fmt==0?144:down_fmt==1?136:down_fmt==2?110:144;
     const int64_t off=2*f*(h/256)*gb,stride=off+h*(f/256)*db;
     TORCH_CHECK(raw.size(1)==stride,"Invalid packed expert stride");
     TORCH_CHECK(xq.dim()==2&&hq.dim()==2&&xq.size(0)==t&&xq.size(1)==h/32*36&&hq.size(0)==t*k&&hq.size(1)==f/32*36,"Invalid Q8_1 scratch geometry");
@@ -684,14 +699,14 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
     launch_q81(x.data_ptr<float>(),xq.data_ptr<uint8_t>(),t,h,nullptr,0,stream);
     #define GU(F,B,TILE,GROUP32) grouped_q81<F,B,TILE,true,GROUP32><<<ggrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off)
     #define DOWN(F,B,TILE,GROUP32) grouped_q81<F,B,TILE,false,GROUP32><<<dgrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),hq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off)
-    #define RUN(TILE,GROUP32) if(gu_fmt==0) {GU(0,144,TILE,GROUP32);} else if(gu_fmt==1) {GU(1,136,TILE,GROUP32);} else {GU(2,110,TILE,GROUP32);} \
+    #define RUN(TILE,GROUP32) if(gu_fmt==0) {GU(0,144,TILE,GROUP32);} else if(gu_fmt==1) {GU(1,136,TILE,GROUP32);} else if(gu_fmt==2) {GU(2,110,TILE,GROUP32);} else {GU(3,144,TILE,GROUP32);} \
         C10_CUDA_KERNEL_LAUNCH_CHECK(); \
         launch_q81(mid.data_ptr<float>(),hq.data_ptr<uint8_t>(),t*k,f,ids.data_ptr<int64_t>(),int(e),stream); \
-        if(down_fmt==0) {DOWN(0,144,TILE,GROUP32);} else if(down_fmt==1) {DOWN(1,136,TILE,GROUP32);} else {DOWN(2,110,TILE,GROUP32);}
+        if(down_fmt==0) {DOWN(0,144,TILE,GROUP32);} else if(down_fmt==1) {DOWN(1,136,TILE,GROUP32);} else if(down_fmt==2) {DOWN(2,110,TILE,GROUP32);} else {DOWN(3,144,TILE,GROUP32);}
     #define FGU(F,B,TILE,SUB) grouped_gu_quant<F,B,TILE,SUB><<<dim3(static_cast<unsigned>(f/32),cap),32*SUB,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),hq.data_ptr<uint8_t>(),int(e),int(k),h,f,stride)
-    #define FRUN(TILE,SUB) if(gu_fmt==0) {FGU(0,144,TILE,SUB);} else if(gu_fmt==1) {FGU(1,136,TILE,SUB);} else {FGU(2,110,TILE,SUB);} \
+    #define FRUN(TILE,SUB) if(gu_fmt==0) {FGU(0,144,TILE,SUB);} else if(gu_fmt==1) {FGU(1,136,TILE,SUB);} else if(gu_fmt==2) {FGU(2,110,TILE,SUB);} else {FGU(3,144,TILE,SUB);} \
         C10_CUDA_KERNEL_LAUNCH_CHECK(); \
-        if(down_fmt==0) {DOWN(0,144,TILE,true);} else if(down_fmt==1) {DOWN(1,136,TILE,true);} else {DOWN(2,110,TILE,true);}
+        if(down_fmt==0) {DOWN(0,144,TILE,true);} else if(down_fmt==1) {DOWN(1,136,TILE,true);} else if(down_fmt==2) {DOWN(2,110,TILE,true);} else {DOWN(3,144,TILE,true);}
     if(fused_subwarp==8) {if(tile==1) {FRUN(1,8)} else {FRUN(4,8)}}
     else if(fused_subwarp==16) {if(tile==1) {FRUN(1,16)} else {FRUN(4,16)}}
     else if(group32) {if(tile==1) {RUN(1,true)} else {RUN(4,true)}}
@@ -707,8 +722,80 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+
+template<int F> __device__ __forceinline__ int dense32_code(const uint8_t* p,int j) {
+    if constexpr(F==0) return int(int8_t(p[2+j]));
+    const int c=(p[2+(j&15)]>>(4*(j/16)))&15;
+    if constexpr(F==1) return c-8;
+    return iq4[c];
+}
+template<int F> __device__ __forceinline__ int dense32_code4(const uint8_t* p,int j) {
+    if constexpr(F==0) return int(bytes4(p+2+j));
+    uint32_t c=(bytes4(p+2+(j&15))>>(4*(j/16)))&0x0f0f0f0f;
+    if constexpr(F==1) return int(__vsub4(c,0x08080808u));
+    return iq4_perm(c);
+}
+template<int F,int B,bool QUANT>
+__global__ void dense32_kernel(const uint8_t* raw,const float* x,const uint8_t* q,float* out,
+                              int64_t rows,int64_t cols,int64_t tokens) {
+    const int lane=threadIdx.x&31;
+    const int64_t ng=cols/32,rb=ng*B;
+    for(int64_t work=int64_t(blockIdx.x)*4+(threadIdx.x>>5);work<rows*tokens;work+=int64_t(gridDim.x)*4) {
+        const int64_t row=work%rows,t=work/rows;
+        const uint8_t* p=raw+row*rb;
+        float v=0;
+        if constexpr(QUANT) {
+            const uint8_t* a=q+t*ng*36;
+            for(int64_t g=lane;g<ng;g+=32) {
+                const uint8_t* w=p+g*B;
+                const uint8_t* y=a+g*36;
+                int acc=0;
+                #pragma unroll
+                for(int j=0;j<32;j+=4)acc=__dp4a(dense32_code4<F>(w,j),int(bytes4(y+4+j)),acc);
+                v+=half_at(w)*half_at(y)*acc;
+            }
+        } else {
+            const float* a=x+t*cols;
+            for(int64_t g=0;g<ng;++g) {
+                const uint8_t* w=p+g*B;
+                v=fmaf(half_at(w)*dense32_code<F>(w,lane),a[g*32+lane],v);
+            }
+        }
+        for(int d=16;d;d>>=1)v+=__shfl_down_sync(0xffffffff,v,d);
+        if(lane==0)out[work]=v;
+    }
+}
+void dense32_out_cuda(const at::Tensor& raw,const at::Tensor& x,at::Tensor out,
+                      const c10::optional<at::Tensor>& q,int64_t fmt) {
+    const auto dev=raw.device();
+    check(raw,dev,at::kByte);check(x,dev,at::kFloat);check(out,dev,at::kFloat);
+    TORCH_CHECK(fmt>=0&&fmt<=2,"Invalid dense32 format");
+    TORCH_CHECK(raw.dim()==2&&x.dim()==2&&out.dim()==2,"Invalid dense32 dimensions");
+    const int64_t r=raw.size(0),t=x.size(0),c=x.size(1),b=fmt==0?34:18;
+    TORCH_CHECK(r>0&&t>0&&c>0&&c%32==0&&raw.size(1)==c/32*b&&out.size(0)==t&&out.size(1)==r,
+                "Invalid dense32 geometry");
+    TORCH_CHECK(!overlaps(out,raw)&&!overlaps(out,x),"dense32 output overlaps input");
+    if(q.has_value()) {
+        check(*q,dev,at::kByte);
+        TORCH_CHECK(q->dim()==2&&q->size(0)==t&&q->size(1)==c/32*36,"Invalid dense32 Q8_1 geometry");
+        TORCH_CHECK(!overlaps(out,*q),"dense32 output overlaps Q8_1");
+    }
+    const c10::cuda::CUDAGuard guard(dev);
+    const auto* prop=at::cuda::getDeviceProperties(raw.get_device());
+    TORCH_CHECK(prop->major==8&&prop->minor==9,"SM89 required");
+    const auto stream=c10::cuda::getCurrentCUDAStream(raw.get_device()).stream();
+    unsigned n=static_cast<unsigned>(std::min<int64_t>(65535,1+(out.numel()-1)/4));
+    #define D32(F,B,Q) dense32_kernel<F,B,Q><<<n,128,0,stream>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),q.has_value()?q->data_ptr<uint8_t>():nullptr,out.data_ptr<float>(),r,c,t)
+    #define D32_RUN(Q) if(fmt==0){D32(0,34,Q);}else if(fmt==1){D32(1,18,Q);}else{D32(2,18,Q);}
+    if(q.has_value()){D32_RUN(true)}else{D32_RUN(false)}
+    #undef D32_RUN
+    #undef D32
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }
 TORCH_LIBRARY_FRAGMENT(strata_kitchen,m) {
+    m.def("dense32_out(Tensor raw, Tensor x, Tensor(a!) out, Tensor? q, int fmt) -> ()");
     m.def("packed_gemv_out(Tensor raw, Tensor x, Tensor(a!) out, int format) -> ()");
     m.def("q81_out(Tensor x, Tensor(a!) q) -> ()");
     m.def("packed_q81_moe_out(Tensor raw, Tensor x, Tensor ids, Tensor scores, Tensor(a!) plan, Tensor(b!) mid, Tensor(c!) parts, Tensor(d!) out, Tensor(e!) xq, Tensor(f!) hq, int gu_fmt, int down_fmt, int tile, bool group32=False, int fused_subwarp=0) -> ()");
@@ -716,6 +803,7 @@ TORCH_LIBRARY_FRAGMENT(strata_kitchen,m) {
 }
 TORCH_LIBRARY_IMPL(strata_kitchen,CUDA,m) {
     m.impl("packed_gemv_out",&packed_gemv_out_cuda);
+    m.impl("dense32_out",&dense32_out_cuda);
     m.impl("packed_grouped_moe_out",&packed_grouped_moe_out_cuda);
     m.impl("q81_out",&q81_out_cuda);
     m.impl("packed_q81_moe_out",&packed_q81_moe_out_cuda);

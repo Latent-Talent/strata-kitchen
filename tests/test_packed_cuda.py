@@ -85,7 +85,7 @@ def test_fused_direct_validation(cuda_extension):
     out = torch.zeros(1,2,device=cuda_extension)
     op = torch.ops.strata_kitchen.packed_gemv_out
     with pytest.raises(RuntimeError, match="format"):
-        op(raw,x,out,3)
+        op(raw,x,out,4)
     with pytest.raises(RuntimeError, match="geometry"):
         op(raw,x,out[:,:1],0)
     with pytest.raises(RuntimeError, match="overlaps"):

@@ -13,7 +13,7 @@ import torch
 from .packed_tables import IQ4_VALUES, IQ3_GRID
 
 BLOCK_VALUES = 256
-BLOCK_BYTES = {"Q4_K": 144, "IQ4_XS": 136, "IQ3_S": 110}
+BLOCK_BYTES = {"Q4_K": 144, "IQ4_XS": 136, "IQ3_S": 110, "Q4_0": 144}
 SCHEMA = "strata-packed-v1"
 
 
@@ -50,6 +50,9 @@ def dequantize(raw, spec):
     spec.validate(raw)
     if __import__("sys").byteorder != "little":
         raise RuntimeError("Packed decode requires little-endian host")
+    if spec.format == "Q4_0":
+        from .checkpoint_rows import decode_rows
+        return decode_rows(raw, "Q4_0")
     b = raw.view(spec.rows, spec.cols // 256, BLOCK_BYTES[spec.format])
     d = _half(b, 0)[..., None, None]
     if spec.format == "Q4_K":
@@ -95,7 +98,12 @@ def scalar_block(raw, fmt):
     out = []
     for i in range(256):
         g, j = divmod(i, 32)
-        if fmt == "Q4_K":
+        if fmt == "Q4_0":
+            off=g*18
+            scale=struct.unpack_from("<e",raw,off)[0]
+            code=(raw[off+2+j%16]>>(4*(j//16)))&15
+            out.append(scale*(code-8))
+        elif fmt == "Q4_K":
             dm = struct.unpack_from("<e", raw, 2)[0]
             if g < 4:
                 scale, minimum = raw[4 + g] % 64, raw[8 + g] % 64
@@ -122,7 +130,7 @@ def synthetic(spec, seed=1):
     """Arbitrary legal code/scale bytes, finite half scale fields; not a quantizer."""
     g = torch.Generator(device="cpu").manual_seed(seed)
     raw = torch.randint(0, 256, (spec.rows, spec.row_bytes), dtype=torch.uint8, generator=g)
-    b = raw.view(-1, BLOCK_BYTES[spec.format])
+    b = raw.view(-1, 18 if spec.format == "Q4_0" else BLOCK_BYTES[spec.format])
     # Use exactly representable finite, varied positive half values.
     scales = torch.randint(1, 17, (b.shape[0],), generator=g).half() / 128
     b[:, :2] = scales.contiguous().view(torch.uint8).reshape(-1, 2)

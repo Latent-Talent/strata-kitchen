@@ -9,7 +9,7 @@ _loaded_path = None
 
 
 def extension_available(operator="moe_combine_out"):
-    if operator not in ("moe_combine_out", "gdn_step_out", "packed_gemv_out", "packed_grouped_moe_out", "q81_out", "packed_q81_moe_out"):
+    if operator not in ("moe_combine_out", "gdn_step_out", "packed_gemv_out", "packed_grouped_moe_out", "q81_out", "packed_q81_moe_out", "dense32_out"):
         raise ValueError("Unknown Strata operator")
     return hasattr(torch.ops.strata_kitchen, operator)
 
@@ -23,10 +23,10 @@ def load_extension(path):
     with _lock:
         if _loaded_path == path:
             return
-        if any(extension_available(op) for op in ("moe_combine_out", "gdn_step_out", "packed_gemv_out", "packed_grouped_moe_out", "q81_out", "packed_q81_moe_out")):
+        if any(extension_available(op) for op in ("moe_combine_out", "gdn_step_out", "packed_gemv_out", "packed_grouped_moe_out", "q81_out", "packed_q81_moe_out", "dense32_out")):
             raise RuntimeError("Operator already registered; restart to change extension")
         torch.ops.load_library(str(path))
-        if not all(extension_available(op) for op in ("moe_combine_out", "gdn_step_out", "packed_gemv_out", "packed_grouped_moe_out", "q81_out", "packed_q81_moe_out")):
+        if not all(extension_available(op) for op in ("moe_combine_out", "gdn_step_out", "packed_gemv_out", "packed_grouped_moe_out", "q81_out", "packed_q81_moe_out", "dense32_out")):
             raise RuntimeError("Library is missing required operators; rebuild and restart")
         _loaded_path = path
 
