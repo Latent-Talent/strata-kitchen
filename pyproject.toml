@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "strata-kitchen"
+version = "0.0.1"
+description = "Experimental standalone Strata-derived Torch kernel bridge"
+requires-python = ">=3.10"
+# Use the existing environment's PyTorch; never upgrade it implicitly.
+dependencies = []
+
+[tool.setuptools.packages.find]
+include = ["strata_kitchen*"]
+
+[tool.setuptools.package-data]
+strata_kitchen = ["csrc/*.cu"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["cuda: requires SM89 GPU and explicitly built CUDA extension"]
