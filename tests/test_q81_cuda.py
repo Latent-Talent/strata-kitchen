@@ -31,8 +31,8 @@ def test_quant(cuda_extension,kind):
 
 @pytest.mark.parametrize("gu,dn",[("Q4_K","IQ3_S"),("IQ4_XS","Q4_K"),("IQ3_S","IQ4_XS")])
 @pytest.mark.parametrize("t,k,pattern",[(1,3,"spread"),(5,4,"hot"),(7,3,"spread")])
-@pytest.mark.parametrize("group32",[False,True])
-def test_q81_routed(cuda_extension,gu,dn,t,k,pattern,group32):
+@pytest.mark.parametrize("group32,fused_subwarp",[(False,0),(True,0),(True,8),(True,16)])
+def test_q81_routed(cuda_extension,gu,dn,t,k,pattern,group32,fused_subwarp):
     spec=ExpertSpec(8,256,512,gu,dn)
     cpu=make_bank(spec)
     x,i,w=inputs(spec,t,k,pattern=pattern)
@@ -40,7 +40,7 @@ def test_q81_routed(cuda_extension,gu,dn,t,k,pattern,group32):
     raw=cpu.to(dev);a,ids,scores=(v.to(dev) for v in (x,i,w))
     plan,mid,parts,out,xq,hq=q81_workspace(spec,t,k,dev)
     for tile in (1,4):
-        q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq,tile=tile,group32=group32)
+        q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq,tile=tile,group32=group32,fused_subwarp=fused_subwarp)
         compare_codes(xq,x)
         compare_codes(hq,mid.reshape(t*k,spec.intermediate))
         m,p,y=staged_reference(cpu,spec,xq.cpu(),hq.cpu(),i,w)
@@ -55,15 +55,15 @@ def test_q81_routed(cuda_extension,gu,dn,t,k,pattern,group32):
         assert pp[2*spec.experts+2:2*spec.experts+2+len(entries)]==entries
     assert torch.equal(raw.cpu(),cpu)
 
-@pytest.mark.parametrize("group32",[False,True])
-def test_real_geometry_and_graph(cuda_extension,group32):
+@pytest.mark.parametrize("group32,fused_subwarp",[(False,0),(True,0),(True,8),(True,16)])
+def test_real_geometry_and_graph(cuda_extension,group32,fused_subwarp):
     spec=ExpertSpec(8,2048,512,"IQ3_S","Q4_K")
     dev=cuda_extension
     cpu=make_bank(spec)
     x,i,w=inputs(spec,4,8,pattern="hot")
     raw=cpu.to(dev);a,ids,scores=(v.to(dev) for v in (x,i,w))
     plan,mid,parts,out,xq,hq=q81_workspace(spec,4,8,dev)
-    def run():q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq,group32=group32)
+    def run():q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq,group32=group32,fused_subwarp=fused_subwarp)
     stream=torch.cuda.Stream(device=dev)
     stream.wait_stream(torch.cuda.current_stream(dev))
     with torch.cuda.stream(stream):run()
@@ -86,8 +86,8 @@ def test_real_geometry_and_graph(cuda_extension,group32):
         torch.cuda.synchronize(dev)
         graph.reset()
 
-@pytest.mark.parametrize("group32",[False,True])
-def test_invalid_route(cuda_extension,group32):
+@pytest.mark.parametrize("group32,fused_subwarp",[(False,0),(True,0),(True,8),(True,16)])
+def test_invalid_route(cuda_extension,group32,fused_subwarp):
     dev=cuda_extension
     spec=ExpertSpec(3,256,256,"Q4_K","IQ3_S")
     raw=make_bank(spec).to(dev)
@@ -95,9 +95,15 @@ def test_invalid_route(cuda_extension,group32):
     ids=torch.tensor([[0,-1]],device=dev)
     scores=torch.ones(1,2,device=dev)
     plan,mid,parts,out,xq,hq=q81_workspace(spec,1,2,dev)
-    q81_moe_out(raw,spec,x,ids,scores,plan,mid,parts,out,xq,hq,group32=group32)
+    q81_moe_out(raw,spec,x,ids,scores,plan,mid,parts,out,xq,hq,group32=group32,fused_subwarp=fused_subwarp)
     assert torch.isnan(out).all()
     assert not hq[1].any()
+    # Reuse poisoned scratch and switch the invalid route to the other slot.
+    hq.fill_(0xA5)
+    ids.copy_(torch.tensor([[-1,0]],device=dev))
+    q81_moe_out(raw,spec,x,ids,scores,plan,mid,parts,out,xq,hq,group32=group32,fused_subwarp=fused_subwarp)
+    assert torch.isnan(out).all()
+    assert not hq[0].any()
 
 def test_contract(cuda_extension):
     dev=cuda_extension
@@ -110,6 +116,10 @@ def test_contract(cuda_extension):
         op(raw,x,i,w,plan,mid,parts,out,xq[:,:-1].contiguous(),hq,0,2,1)
     with pytest.raises(RuntimeError,match="overlaps"):
         op(raw,x,i,w,plan,mid,parts,x,xq,hq,0,2,1)
+    with pytest.raises(RuntimeError,match="Fused quantization"):
+        op(raw,x,i,w,plan,mid,parts,out,xq,hq,0,2,1,False,8)
+    with pytest.raises(RuntimeError,match="Fused quantization"):
+        op(raw,x,i,w,plan,mid,parts,out,xq,hq,0,2,1,True,32)
 
 
 def header_fixture():
@@ -141,14 +151,15 @@ def test_header_alignment(cuda_extension):
     assert (raw==0xA5).all()
 
 
-def test_group32_large_route_plan(cuda_extension):
+@pytest.mark.parametrize("fused_subwarp",[0,8,16])
+def test_group32_large_route_plan(cuda_extension,fused_subwarp):
     spec=ExpertSpec(256,256,256,"IQ3_S","IQ4_XS")
     cpu=make_bank(spec)
     dev=cuda_extension
     x,ids,scores=inputs(spec,64,8)
     raw=cpu.to(dev);a,i,w=(v.to(dev) for v in (x,ids,scores))
     plan,mid,parts,out,xq,hq=q81_workspace(spec,64,8,dev)
-    q81_moe_out(raw,spec,a,i,w,plan,mid,parts,out,xq,hq,group32=True)
+    q81_moe_out(raw,spec,a,i,w,plan,mid,parts,out,xq,hq,group32=True,fused_subwarp=fused_subwarp)
     groups,starts,entries=host_plan(ids,spec.experts)
     pp=plan.cpu().tolist()
     assert pp[0]==len(groups)

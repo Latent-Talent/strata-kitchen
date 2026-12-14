@@ -2,7 +2,7 @@
 import torch
 
 from ..routed import ExpertSpec,make_bank,inputs,check_parity
-from ..q81 import q81_workspace,q81_moe_out,staged_reference
+from ..q81 import q81_workspace,q81_moe_out,staged_reference,quantize_reference
 from .probe import _pending,_check_pending,_snapshot
 from .headless import _unload
 
@@ -45,18 +45,22 @@ def run_q81_probe(cycles):
                 spec.validate(weight)
                 if cycle==0 and not torch.equal(weight.cpu(),cpu):
                     raise RuntimeError("Native lease altered bytes")
-                q81_moe_out(weight,spec,a,i,w,plan,mid,parts,out,xq,hq,group32=True)
+                fused_subwarp=8 if cycle%2==0 else 16
+                q81_moe_out(weight,spec,a,i,w,plan,mid,parts,out,xq,hq,group32=True,fused_subwarp=fused_subwarp)
                 del weight
             # Synchronize only after releasing the native cast lease.
             torch.cuda.synchronize(device)
             _check_pending(mm,pending)
-            m,p,y=staged_reference(cpu,spec,xq.cpu(),hq.cpu(),ids,scores)
+            xc,hc=xq.cpu(),hq.cpu()
+            if not torch.equal(xc,quantize_reference(x)) or not torch.equal(hc,quantize_reference(mid.reshape(-1,spec.intermediate).cpu())):
+                raise RuntimeError("Fused live activation code parity failed")
+            m,p,y=staged_reference(cpu,spec,xc,hc,ids,scores)
             errors={"gate_up":check_parity(mid,m),"out":check_parity(out,y),"parts":check_parity(parts,p)}
             resident=_snapshot(patcher,device)
             freed=patcher.partially_unload(patcher.offload_device,resident["native_loaded_bytes"]) if resident["native_loaded_bytes"] else 0
             torch.cuda.synchronize(device)
             after=_snapshot(patcher,device)
-            records.append({"cycle":cycle+1,"normalized_max_error":errors,
+            records.append({"cycle":cycle+1,"fused_subwarp":fused_subwarp,"normalized_max_error":errors,"activation_byte_parity":True,
                             "vbar_present":hasattr(model.bank,"_v"),"after_cast":resident,
                             "native_reported_freed_bytes":int(freed),"after_unload":after})
     finally:
@@ -67,7 +71,7 @@ def run_q81_probe(cycles):
         c["vbar_present"] and c["native_reported_freed_bytes"]>0 and
         c["after_unload"]["native_loaded_bytes"]<c["after_cast"]["native_loaded_bytes"] for c in records))
     return {"status":"passed" if passed else "inconclusive",
-            "scope":"synthetic combined expert bank, single native cast lease, full-group Q8_1 DP4A MoE",
+            "scope":"synthetic combined expert bank, single native cast lease, fused gate/up SwiGLU Q8_1 DP4A MoE",
             "experts":spec.experts,"hidden":spec.hidden,"intermediate":spec.intermediate,
             "gate_up_format":spec.gate_up_format,"down_format":spec.down_format,
             "packed_bytes":cpu.nbytes,"cycles":records,"final":final}
