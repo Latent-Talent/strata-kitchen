@@ -1,6 +1,6 @@
 # Phase 1 — standalone kernel bridge
 
-Status: prototype implementation, GPU qualification pending. Not a ComfyUI custom node yet. No core files, installed packages, launch flags or model files are changed. First kernel is a Strata-derived MoE output reduction, not packed expert GEMM or a complete transformer. Chosen because its allocation-free ordered stream ABI lets us verify the integration boundary without confounding quantization or residency.
+Status: standalone operators passed initial RTX 4090 CPU/GPU tests under both allocators; native integration and remaining profiling gates open. Not a ComfyUI custom node yet. No core files, installed packages, launch flags or model files are changed. First kernel is a Strata-derived MoE output reduction, not packed expert GEMM or a complete transformer. Chosen because its allocation-free ordered stream ABI lets us verify the integration boundary without confounding quantization or residency.
 
 ## Contract
 
@@ -63,3 +63,7 @@ The GDN benchmark can also be run directly after a successful build/export:
     python -m benchmarks.bench_gdn_step
 
 Both microbenchmarks time isolated operators; neither establishes full-model throughput or AIMDO reclamation.
+
+## Hardware qualification update
+
+See [RTX 4090 results, December 13](qualification/RTX4090-20261213.md). User-run CUDA build and 30/30 GPU tests succeeded with both allocator settings. The qualification runner reached its final report. Native allocator MoE reduction speedup over the eager reference was 6.54–9.14x. Full GDN and asynchronous allocator benchmark numbers are not yet supplied. This validates the standalone bridge, not AIMDO integration or overall model speed.
