@@ -1,0 +1,19 @@
+# Phase 4: Strata-derived grouped expert execution
+
+Reference: Strata commit 68d642db54d4e41054f74ff09d9d173dbcaa446d.
+- [iq_kernels.hpp](https://github.com/Niko1221/Strata/blob/68d642db54d4e41054f74ff09d9d173dbcaa446d/engine/include/strata/kernels/iq_kernels.hpp), blob b2ebaf3216125ec90be8a061d3c96f6790f242a9. NativeExpertLayout, native_expert_grouped, native_expert_scratch_bytes, q8_1 activation interface.
+- [iq_kernels.cu](https://github.com/Niko1221/Strata/blob/68d642db54d4e41054f74ff09d9d173dbcaa446d/engine/src/kernels/cuda/iq_kernels.cu), blob ceb01d169452e1a0bc0d07ab97abce43b728711b. native_expert_layout (6125+), native_gu_multi_kernel (2334+), q8_1_store and swiglu_q8_1_entries_kernel (3369 vicinity), grouped dispatch (7646+).
+
+## Adopted design
+
+The native plain GGUF expert layout is gate rows, up rows, down rows. Gate/up share format; down may differ. Exact byte offsets match Strata's NativeExpertLayout for the selected Q4_K, IQ4_XS and IQ3_S formats; no NVFP4 scale tail, nibble slot or Hadamard rotation is implemented. Raw expert index offsets replace Strata's device pointer table so a single native ComfyUI cast lease owns all selected weights. No pointer cache or external allocator.
+
+Compact active expert groups, group-start offsets and destination entry indices correspond to upstream grp_ptr/grp_start/n_groups/ent_dst/ent_tok. Token index derives from destination / top_k. Device group plan is rebuilt every invocation from IDs (including graph replay). One planning launch, two projection launches and one ordered weighted reduction. Four-entry weight reuse is based on upstream GRP_NC=4 multi-entry dot design; a one-entry variant isolates reuse benefit. IQ grid/table is staged in shared memory per block, as in the upstream multi-entry kernels. Fused gate/up SwiGLU writes caller-owned mid, then down writes original route destinations. Invalid device indices produce NaN at the token output without any invalid pointer access. Fixed plan capacity: 256 experts, 4096 routes, top_k<=15. All writable buffers supplied by caller, no runtime GPU allocations inside the op.
+
+## Deliberate deviations / next work
+
+This is an FP32 activation control implementation, not upstream integer-dot parity or a port of its optimized grouped kernels. Strata uses q8_1 (32 signed int8 values, fp16 scale and fp16 sum of original activations), with shared decoding across entries and fused SwiGLU+quantization. The next performance candidate must implement that exact numerical contract, compare against a quantized reference rather than FP32 alone, and use integer dot products (dp4a on SM89). Do not conflate Q8_1 with Strata OWN-I8's FP32-scale block or assume upstream AMD/Blackwell optimized geometry applies to Ada. EXPDEC/nibble specialized 2560/640 layouts do not match the initial 2048/512 target. Native group-plan construction currently scans routes per expert in a single block; measure it before extending to long prefill. No activation quantization yet; no shared expert, LoRA/PK, real checkpoint loader, production graph/lease lifetime or end-to-end model qualification yet.
+
+## Qualification
+
+CPU layout and FP64 reference; GPU mixed-format routing, exact compact plan, duplicate/invalid routes, group reuse, 2048/512 top8 geometry, allocation stability, ordinary Torch graph replay with changed routes and input, direct validation. Benchmark matched prior same-bank packed GEMV sequential calls versus grouped tile1 and tile4, same weights/activations and routing, hot and spread 1/4/16 token configurations. Sequential timings cap iterations/repeats; report both counts and timings. Native lease probe uses one combined 32-expert bank with no GPU dense expansion; release before synchronization, verify CPU FP64 reference and native reclaim/reacquire. All synthetic; no comparison to optimized Kitchen or Strata Q8_1 until matched activation/weight contracts are available.
