@@ -29,3 +29,7 @@ Repeat with native backend if needed to isolate failures in native casting versu
 ## Headless qualification before installing the node
 
 See [HEADLESS_QUALIFICATION.md](HEADLESS_QUALIFICATION.md). From the source checkout, run python scripts/qualify_comfy.py --comfy-root ~/ComfyUI in the existing virtual environment. No custom node installation or server startup required. Complete all six independent stages before trying the workflow node. Headless tests still need to run on the target installation.
+
+## Hardware state qualification update
+
+Both headless writable-state stages passed on RTX 4090 with AIMDO enabled and ModelPatcherDynamic. Six cycles recovered exactly 32 MiB of driver free memory per unload, with output/snapshot parity and constant live Torch bytes within each allocator. See [state qualification results](qualification/RTX4090-PHASE2-STATE.md). The supplied summary covers only state; weight and lease lifecycle results remain outstanding. No real-model acceleration or full native integration pass is claimed.
