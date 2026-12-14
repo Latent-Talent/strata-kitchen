@@ -12,7 +12,7 @@ from .qualification import _write_report,_memory,_library,_revision,_now,ROOT
 from .probe import _pending,_check_pending,_snapshot
 from .headless import _unload
 log=logging.getLogger(__name__)
-STAGES=("inventory","assemble_model","cold_forward","chunk_parity","prefill_decode","mtp_teacher_forced","cleanup")
+STAGES=("inventory","assemble_model","gpu_admission","cpu_tables","cold_forward","chunk_parity","prefill_decode","mtp_teacher_forced","cleanup")
 
 def finite(x):
     if not torch.isfinite(x).all():raise RuntimeError("Nonfinite model logits/hidden")
@@ -73,17 +73,51 @@ def run_model(output_dir,model_path,iterations=50,repeats=3,include_fused=False,
         done()
         stage("assemble_model")
         start=perf_counter()
-        model=Qwen4TextModel(ckpt,device,check,host_available)
+        report["assembly_progress"]=[]
+        def assembled(i,staged,available):
+            report["assembly_progress"].append({"layer":i,"staged_bytes":staged,"host_available_bytes":available})
+            save()
+        model=Qwen4TextModel(ckpt,device,check,host_available,on_assembly=assembled)
         report["assembly_seconds"]=perf_counter()-start;report["budget"]=model.budget
         report["config"]={"base_layers":model.n,"max_context":model.max_context,"qsa_all_visible_budget":model.qsa_budget,
                           "hidden":model.h,"hc":model.hc,"gdn_key_heads":model.hk,"gdn_value_heads":model.hv,
                           "rope_dim":model.nrot,"rope_base":model.rope_base,"rope_factor":model.rope_factor,
                           "route_scale":model.route_scale,"rms_eps":model.eps}
-        del ckpt
-        patcher=mp.CoreModelPatcher(model,device,torch.device("cpu"))
+        done()
+        stage("gpu_admission")
+        patcher=mp.CoreModelPatcher(model,device,torch.device("cpu"),fast_disk=True)
         if not patcher.is_dynamic():raise RuntimeError("Expected dynamic model owner")
         start=perf_counter();mm.load_models_gpu([patcher],memory_required=1024**3);synchronize()
-        report["admission_seconds"]=perf_counter()-start;done()
+        report["admission_seconds"]=perf_counter()-start
+        # Populate the existing native owner before allocating the PLE RAM
+        # table. A single scoped lease at a time, no manual VRAM cache.
+        import comfy.ops as ops
+        report["gpu_admission"]=[]
+        start=perf_counter()
+        for i,slab in enumerate(list(model.blocks)+[model.head]):
+            check()
+            with ops.CastBiasWeightContext(slab.bank,input=None,dtype=torch.uint8,device=device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
+                if bias is not None or raw.device!=device or raw.numel()!=slab.bank.weight.numel():raise RuntimeError("Invalid file-backed native lease")
+                # Compare small samples, never expand or read back a full slab.
+                flat=raw.reshape(-1);src=slab.bank.weight.reshape(-1)
+                for lo in (0,max(0,flat.numel()-64)):
+                    if not torch.equal(flat[lo:lo+64].cpu(),src[lo:lo+64].cpu()):raise RuntimeError("File-backed GPU slab byte mismatch")
+                del flat,src,raw
+            synchronize();_check_pending(mm,pending)
+            if i==0 or (i+1)%5==0 or i==len(model.blocks):
+                m=_snapshot(patcher,device);m.update(slab=i,host_available_bytes=host_available())
+                report["gpu_admission"].append(m);save()
+                log.warning("Strata GPU admission slab %s/%s: %.2f GiB native, %.2f GiB free",i+1,len(model.blocks)+1,m["native_loaded_bytes"]/GIB,m["driver_free_bytes"]/GIB)
+                if m["host_available_bytes"] is not None and m["host_available_bytes"]<2*GIB:raise RuntimeError("Host memory pressure during native admission")
+        report["gpu_fault_seconds"]=perf_counter()-start
+        if _snapshot(patcher,device)["native_loaded_bytes"]<model.raw_bytes:raise RuntimeError("Complete file-backed model residency not retained")
+        done()
+        stage("cpu_tables")
+        start=perf_counter();model.own_tables(ckpt,check,host_available)
+        report["cpu_table_seconds"]=perf_counter()-start
+        report["after_tables"]={"host_available_bytes":host_available(),**_snapshot(patcher,device)}
+        del ckpt,slab
+        done()
         stage("cold_forward")
         model.mode="fp32"
         state=RequestState()

@@ -19,6 +19,7 @@ from ..dense32 import dense_out
 from ..routed import grouped_out,workspace
 from ..q81 import q81_out,q81_workspace,q81_moe_out
 from ..gdn import gdn_step_out
+from .slab_backing import SlabBacking,cool_sources
 
 log=logging.getLogger(__name__)
 GIB=1024**3
@@ -93,7 +94,7 @@ def entries_for(ckpt,index):
 
 class LayerSlab(torch.nn.Module):
     """One native cast per connected block, no nested casts or retained pointers."""
-    def __init__(self,ckpt,index,layout):
+    def __init__(self,ckpt,index,layout,backing):
         super().__init__()
         import comfy.ops as ops
         self.index=index
@@ -113,7 +114,12 @@ class LayerSlab(torch.nn.Module):
                 np.copyto(bank[:,lo:hi],src)
                 if not np.array_equal(bank[:,lo:hi],src):raise RuntimeError("Expert packing mismatch")
         self.bank=ops.manual_cast.Linear(size,1,bias=False,device="cpu",dtype=torch.uint8)
-        self.bank.weight=torch.nn.Parameter(raw,requires_grad=False)
+        mapped=backing.map(raw)
+        self.bank.weight=torch.nn.Parameter(mapped,requires_grad=False)
+        if getattr(self.bank.weight.untyped_storage(),"_comfy_tensor_file_slice",None) is None:
+            raise RuntimeError("Native file slice lost during parameter registration")
+        del dest,raw,mapped
+        cool_sources(ckpt)
 
 class SlabView:
     """Request-local view of the current native lease; never store on model."""
@@ -165,7 +171,7 @@ class RequestState:
     valid:bool=True
 
 class Qwen4TextModel(torch.nn.Module):
-    def __init__(self,ckpt,device,check,host_available,mode="fp32"):
+    def __init__(self,ckpt,device,check,host_available,mode="fp32",scratch_dir=None,on_assembly=None):
         super().__init__()
         self.device=torch.device("cpu")
         self.compute_device=device
@@ -202,36 +208,65 @@ class Qwen4TextModel(torch.nn.Module):
         head_layout=entries_for(ckpt,None)
         self.raw_bytes=sum(x[3] for x in layouts)+head_layout[3]
         self.native_budget=sum(align(x[3],32*MIB) for x in layouts+[head_layout])
-        self.host_bytes=self.raw_bytes+self.table.raw.nbytes+self.embedding.raw.nbytes
+        # Model slabs have reclaimable file backing; only tables and one
+        # staging slab are required as anonymous CPU memory.
+        self.host_bytes=max(x[3] for x in layouts+[head_layout])+self.table.raw.nbytes+self.embedding.raw.nbytes
         free,_=torch.cuda.mem_get_info(device)
         avail=host_available()
         if free<self.native_budget+2*GIB:raise RuntimeError("Insufficient free VRAM for complete packed model + 2 GiB headroom")
         if avail is None or avail<self.host_bytes+8*GIB:raise RuntimeError("Insufficient host RAM for full model and owned PLE/embedding + 8 GiB headroom")
         self.budget={"raw_weight_bytes":self.raw_bytes,"estimated_native_bytes":self.native_budget,
                      "host_bytes":self.host_bytes,"host_available":avail,"driver_free":int(free)}
+        if scratch_dir is None:
+            import folder_paths
+            scratch_dir=folder_paths.get_temp_directory()
+        backing=SlabBacking(scratch_dir,self.raw_bytes)
+        self.budget.update(backing="native_safetensors_file_slice",scratch_directory=str(backing.directory),
+                           scratch_required_bytes=self.raw_bytes,scratch_free_bytes=backing.disk_free)
         self.blocks=torch.nn.ModuleList()
         for i,layout in enumerate(layouts):
             check()
-            self.blocks.append(LayerSlab(ckpt,i,layout))
-            log.warning("Strata assembled full block %s/%s",i+1,len(layouts))
-        self.head=LayerSlab(ckpt,None,head_layout)
+            self.blocks.append(LayerSlab(ckpt,i,layout,backing))
+            avail=host_available()
+            log.warning("Strata staged file-backed block %s/%s; host available %.2f GiB",i+1,len(layouts),(avail or 0)/GIB)
+            if on_assembly:on_assembly(i,backing.bytes,avail)
+            if avail is not None and avail<2*GIB:raise RuntimeError("Host memory pressure during slab staging")
+        self.head=LayerSlab(ckpt,None,head_layout,backing)
+        self.budget["staged_bytes"]=backing.bytes
+        # Delay anonymous table allocation until the native GPU owner is admitted.
+        self._tables_owned=False
+
+    def own_tables(self,ckpt,check,host_available):
+        if self._tables_owned:return
+        avail=host_available()
+        required=self.table.raw.nbytes+self.embedding.raw.nbytes
+        if avail is None or avail<required+4*GIB:
+            raise RuntimeError("Insufficient host RAM for PLE and embedding after GPU admission")
         def own(table,label):
             original=table.raw;owned=np.empty_like(original)
             chunk=max(1,64*MIB//table.row_bytes)
             for lo in range(0,table.rows,chunk):
                 check();hi=min(table.rows,lo+chunk)
                 np.copyto(owned[lo:hi],original[lo:hi])
-                if lo//chunk%32==0:log.warning("Strata RAM %s %.2f/%.2f GiB",label,hi*table.row_bytes/GIB,original.nbytes/GIB)
+                if lo//chunk%16==0:
+                    cool_sources(ckpt)
+                    avail=host_available()
+                    log.warning("Strata RAM %s %.2f/%.2f GiB; host available %.2f GiB",label,hi*table.row_bytes/GIB,original.nbytes/GIB,(avail or 0)/GIB)
+                    if avail is not None and avail<2*GIB:raise RuntimeError("Host memory pressure during table copy")
             table.raw=owned
             # Do not retain the reader/mmap tensor through the owned table.
             table.tensor=None
         own(self.embedding,"token embedding")
         own(self.table,"PLE")
+        cool_sources(ckpt)
+        self._tables_owned=True
 
     def get_dtype(self):return torch.uint8
     def embed(self,tokens):
+        if not self._tables_owned:raise RuntimeError("CPU tables not initialized")
         return self.embedding.lookup(tokens).to(self.compute_device)
     def ple_embed(self,tokens,history):
+        if not self._tables_owned:raise RuntimeError("CPU tables not initialized")
         ids=self.ple_hash.indices(tokens,history).reshape(-1)
         parts=[self.table.lookup(ids[i:i+4096]) for i in range(0,len(ids),4096)]
         return torch.cat(parts).reshape(len(tokens),self.h).to(self.compute_device)
