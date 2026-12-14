@@ -153,9 +153,11 @@ def _library():
     library = Path(marker.read_text(encoding="utf-8").strip()).resolve(strict=True)
     if not library.is_file() or not library.is_relative_to((ROOT / ".build").resolve()):
         raise RuntimeError("Extension marker must identify a local .build library; rebuild in this checkout")
+    digest = hashlib.sha256()
     with library.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    return library, digest
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return library, digest.hexdigest()
 
 
 def _memory(torch, device, mm):
@@ -283,13 +285,16 @@ def run_report(output_dir, *, cycles=3, iterations=200, repeats=5,
 
             # Qualify plain Torch kernels first. The live CUDA context is not
             # used for these tests; a child failure cannot poison it.
+            gpu_ready = {}
             for allocator in allocators:
-                stage(allocator + "_gpu_tests",
-                      lambda a=allocator: child_guard(lambda: _pytest(a, library, check)))
+                gpu_ready[allocator] = stage(allocator + "_gpu_tests",
+                      lambda a=allocator: child_guard(lambda: _pytest(a, library, check))) == "passed"
                 for name in ("moe_combine", "gdn_step"):
                     stage(allocator + "_benchmark_" + name,
                           lambda a=allocator, n=name: child_guard(
-                              lambda: _benchmark(n, a, library, iterations, repeats, check)))
+                              lambda: _benchmark(n, a, library, iterations, repeats, check))
+                          if gpu_ready[a] else {"status": "inconclusive",
+                              "reason": "Standalone CUDA correctness tests did not pass"})
 
             # Real native cast and writable-state paths on the execution
             # thread, using the existing server's AIMDO and active allocator.
@@ -302,11 +307,11 @@ def run_report(output_dir, *, cycles=3, iterations=200, repeats=5,
                     after = _memory(torch, device, mm)
                     return {**result, "allocator": active,
                             "process": "running_comfyui", "before": before, "after": after}
-                if native_ready and cpu_ready:
+                if native_ready and cpu_ready and gpu_ready.get(active, False):
                     native_ready = stage("live_" + suite, native) == "passed"
                 else:
                     stage("live_" + suite, lambda: {"status": "inconclusive",
-                          "reason": "Preflight, CPU or earlier live native stage did not pass"})
+                          "reason": "Preflight, CPU, active CUDA tests or earlier live native stage did not pass"})
             report["after"] = _memory(torch, device, mm)
         report["status"] = _overall(report["stages"])
     except Exception as exc:
