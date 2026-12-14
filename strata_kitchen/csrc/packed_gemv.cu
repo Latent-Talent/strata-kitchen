@@ -422,7 +422,93 @@ template<int F> __device__ __forceinline__ float qdot(Dot4 w,const uint8_t* a,in
     if constexpr(F==0) return d*(w.d*dot-w.m*__dp4a(0x01010101,codes,0));
     else return d*(w.d*dot);
 }
-template<int F,int B,int TILE,bool GU>
+
+/* Full 32-value Q8_1 group dot. Adapt the pinned Strata vec_dot_*_q8_1
+ * integer accumulation, byte permute IQ4 lookup, and vector sign operations.
+ * One lane owns one activation block (four GGML blocks per warp).
+ * Strata/ggml source lineage and differences: docs/Q8_PHASE.md.
+ */
+struct GroupScale {float d,m;};
+template<int F> __device__ __forceinline__ GroupScale group_scale(const uint8_t* p,int g) {
+    float d=half_at(p),m=0;
+    if constexpr(F==0) {
+        const uint8_t* s=p+4;
+        int scale=g<4?s[g]&63:(s[g+4]&15)|((s[g-4]>>6)<<4);
+        int mn=g<4?s[g+4]&63:(s[g+4]>>4)|((s[g]>>6)<<4);
+        d*=scale;m=half_at(p+2)*mn;
+    } else if constexpr(F==1) {
+        int high=p[2]|(int(p[3])<<8);
+        int scale=((p[4+g/2]>>(4*(g&1)))&15)|(((high>>(2*g))&3)<<4);
+        d*=scale-32;
+    } else {
+        d*=1+2*((p[106+g/2]>>(4*(g&1)))&15);
+    }
+    return {d,m};
+}
+// NVIDIA register lookup following the two-half permute approach in
+// Strata get_int_from_table_16. Select four nibbles in separate bytes.
+__device__ __forceinline__ int iq4_perm(uint32_t codes) {
+    const uint32_t sel=(codes&7u)|((codes>>4)&0x70u)|((codes>>8)&0x700u)|((codes>>12)&0x7000u);
+    const uint32_t high=((codes>>1)&4u)|((codes>>5)&0x40u)|((codes>>9)&0x400u)|((codes>>13)&0x4000u);
+    const uint32_t lo=__byte_perm(0xbfad9881u,0xf6eaddcfu,sel);
+    const uint32_t hi=__byte_perm(0x26190d01u,0x71594535u,sel);
+    return int(__byte_perm(lo,hi,0x3210u|high));
+}
+template<int F> __device__ __forceinline__ int group_code4(const uint8_t* p,int g,int j,const uint32_t* grid) {
+    if constexpr(F==0) {
+        return int((bytes4(p+16+(g/2)*32+j)>>(4*(g&1)))&0x0f0f0f0f);
+    } else if constexpr(F==1) {
+        return iq4_perm((bytes4(p+8+g*16+(j&15))>>(4*(j/16)))&0x0f0f0f0f);
+    } else {
+        const int ix=p[2+g*8+j/4]|(((p[66+g]>>(j/4))&1)<<8);
+        const int mag=int(grid[ix]);
+        const unsigned signs=(p[74+g*4+j/8]>>(j&7))&15;
+        // Expand sign bits to four 0xff bytes, then negate independently
+        // without cross-byte carry, as in Strata vec_dot_iq3_s_q8_1.
+        const unsigned msb=((signs&1u)<<7)|((signs&2u)<<14)|((signs&4u)<<21)|((signs&8u)<<28);
+        const int mask=__vcmpne4(msb,0u);
+        return int(__vsub4(unsigned(mag)^unsigned(mask),unsigned(mask)));
+    }
+}
+template<int F,int TILE,bool GU>
+__device__ __forceinline__ void full_group_dot(const uint8_t* wr,const uint8_t* ur,
+                     int g,const uint8_t* const (&a)[TILE],int n,int64_t block,
+                     const uint32_t* grid,float (&s)[TILE],float (&u)[TILE]) {
+    const GroupScale w=group_scale<F>(wr,g);
+    GroupScale up{};
+    if constexpr(GU)up=group_scale<F>(ur,g);
+    int acc[TILE]={},accu[TILE]={},sum[TILE]={};
+    const uint8_t* ax[TILE]={};
+    #pragma unroll
+    for(int t=0;t<TILE;++t)if(t<n)ax[t]=a[t]+(block*8+g)*36;
+    #pragma unroll
+    for(int j=0;j<32;j+=4) {
+        const int code=group_code4<F>(wr,g,j,grid);
+        int codeu=0;
+        if constexpr(GU)codeu=group_code4<F>(ur,g,j,grid);
+        #pragma unroll
+        for(int t=0;t<TILE;++t)if(t<n) {
+            // Q8_1 headers and code vectors are 4-byte aligned by contract.
+            const int x=*reinterpret_cast<const int*>(ax[t]+4+j);
+            acc[t]=__dp4a(code,x,acc[t]);
+            if constexpr(GU)accu[t]=__dp4a(codeu,x,accu[t]);
+            if constexpr(F==0)sum[t]=__dp4a(0x01010101,x,sum[t]);
+        }
+    }
+    #pragma unroll
+    for(int t=0;t<TILE;++t)if(t<n) {
+        const float d=half_at(ax[t]);
+        if constexpr(F==0) {
+            s[t]+=d*(w.d*acc[t]-w.m*sum[t]);
+            if constexpr(GU)u[t]+=d*(up.d*accu[t]-up.m*sum[t]);
+        } else {
+            s[t]+=(d*w.d)*acc[t];
+            if constexpr(GU)u[t]+=(d*up.d)*accu[t];
+        }
+    }
+}
+
+template<int F,int B,int TILE,bool GU,bool GROUP32>
 __global__ void grouped_q81(const uint8_t* raw,const uint8_t* x,const int32_t* plan,
                              float* dst,int e,int k,int64_t h,int64_t f,int64_t stride,int64_t down_off) {
     const int group_id=blockIdx.y;
@@ -451,17 +537,24 @@ __global__ void grouped_q81(const uint8_t* raw,const uint8_t* x,const int32_t* p
         for(int t=0;t<TILE;++t)if(t<n) {
             ent[t]=entries[first+t];a[t]=x+int64_t(GU?ent[t]/k:ent[t])*ab;
         }
-        for(int64_t b=0;b<cols/256;++b) {
-            #pragma unroll
-            for(int g0=0;g0<8;g0+=4) {
-                int g=g0+(lane>>3);
-                Dot4 w=dot4<F>(wr+b*B,g,j4,grid,lut),up{};
-                if constexpr(GU)up=dot4<F>(ur+b*B,g,j4,grid,lut);
+        if constexpr(GROUP32) {
+            const int g=lane&7;
+            for(int64_t b=lane>>3;b<cols/256;b+=4) {
+                full_group_dot<F,TILE,GU>(wr+b*B,GU?ur+b*B:nullptr,g,a,n,b,grid,s,u);
+            }
+        } else {
+            for(int64_t b=0;b<cols/256;++b) {
                 #pragma unroll
-                for(int t=0;t<TILE;++t)if(t<n) {
-                    const uint8_t* ax=a[t]+(b*8+g)*36;
-                    s[t]+=qdot<F>(w,ax,j4);
-                    if constexpr(GU)u[t]+=qdot<F>(up,ax,j4);
+                for(int g0=0;g0<8;g0+=4) {
+                    int g=g0+(lane>>3);
+                    Dot4 w=dot4<F>(wr+b*B,g,j4,grid,lut),up{};
+                    if constexpr(GU)up=dot4<F>(ur+b*B,g,j4,grid,lut);
+                    #pragma unroll
+                    for(int t=0;t<TILE;++t)if(t<n) {
+                        const uint8_t* ax=a[t]+(b*8+g)*36;
+                        s[t]+=qdot<F>(w,ax,j4);
+                        if constexpr(GU)u[t]+=qdot<F>(up,ax,j4);
+                    }
                 }
             }
         }
@@ -482,7 +575,7 @@ __global__ void grouped_q81(const uint8_t* raw,const uint8_t* x,const int32_t* p
 
 void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at::Tensor& ids,
                         const at::Tensor& scores,at::Tensor plan,at::Tensor mid,at::Tensor parts,at::Tensor out,at::Tensor xq,at::Tensor hq,
-                        int64_t gu_fmt,int64_t down_fmt,int64_t tile) {
+                        int64_t gu_fmt,int64_t down_fmt,int64_t tile,bool group32) {
     const auto dev=raw.device();
     check(raw,dev,at::kByte);check(x,dev,at::kFloat);check(ids,dev,at::kLong);
     check(scores,dev,at::kFloat);check(plan,dev,at::kInt);check(mid,dev,at::kFloat);
@@ -516,13 +609,14 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
     build_groups<<<1,256,0,stream>>>(ids.data_ptr<int64_t>(),plan.data_ptr<int32_t>(),int(e),int(t*k));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     launch_q81(x.data_ptr<float>(),xq.data_ptr<uint8_t>(),t,h,nullptr,0,stream);
-    #define GU(F,B,TILE) grouped_q81<F,B,TILE,true><<<ggrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off)
-    #define DOWN(F,B,TILE) grouped_q81<F,B,TILE,false><<<dgrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),hq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off)
-    #define RUN(TILE) if(gu_fmt==0) {GU(0,144,TILE);} else if(gu_fmt==1) {GU(1,136,TILE);} else {GU(2,110,TILE);} \
+    #define GU(F,B,TILE,GROUP32) grouped_q81<F,B,TILE,true,GROUP32><<<ggrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off)
+    #define DOWN(F,B,TILE,GROUP32) grouped_q81<F,B,TILE,false,GROUP32><<<dgrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),hq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off)
+    #define RUN(TILE,GROUP32) if(gu_fmt==0) {GU(0,144,TILE,GROUP32);} else if(gu_fmt==1) {GU(1,136,TILE,GROUP32);} else {GU(2,110,TILE,GROUP32);} \
         C10_CUDA_KERNEL_LAUNCH_CHECK(); \
         launch_q81(mid.data_ptr<float>(),hq.data_ptr<uint8_t>(),t*k,f,ids.data_ptr<int64_t>(),int(e),stream); \
-        if(down_fmt==0) {DOWN(0,144,TILE);} else if(down_fmt==1) {DOWN(1,136,TILE);} else {DOWN(2,110,TILE);}
-    if(tile==1) {RUN(1)} else {RUN(4)}
+        if(down_fmt==0) {DOWN(0,144,TILE,GROUP32);} else if(down_fmt==1) {DOWN(1,136,TILE,GROUP32);} else {DOWN(2,110,TILE,GROUP32);}
+    if(group32) {if(tile==1) {RUN(1,true)} else {RUN(4,true)}}
+    else {if(tile==1) {RUN(1,false)} else {RUN(4,false)}}
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     #undef RUN
     #undef GU
@@ -536,7 +630,7 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
 TORCH_LIBRARY_FRAGMENT(strata_kitchen,m) {
     m.def("packed_gemv_out(Tensor raw, Tensor x, Tensor(a!) out, int format) -> ()");
     m.def("q81_out(Tensor x, Tensor(a!) q) -> ()");
-    m.def("packed_q81_moe_out(Tensor raw, Tensor x, Tensor ids, Tensor scores, Tensor(a!) plan, Tensor(b!) mid, Tensor(c!) parts, Tensor(d!) out, Tensor(e!) xq, Tensor(f!) hq, int gu_fmt, int down_fmt, int tile) -> ()");
+    m.def("packed_q81_moe_out(Tensor raw, Tensor x, Tensor ids, Tensor scores, Tensor(a!) plan, Tensor(b!) mid, Tensor(c!) parts, Tensor(d!) out, Tensor(e!) xq, Tensor(f!) hq, int gu_fmt, int down_fmt, int tile, bool group32=False) -> ()");
     m.def("packed_grouped_moe_out(Tensor raw, Tensor x, Tensor ids, Tensor scores, Tensor(a!) plan, Tensor(b!) mid, Tensor(c!) parts, Tensor(d!) out, int gu_fmt, int down_fmt, int tile) -> ()");
 }
 TORCH_LIBRARY_IMPL(strata_kitchen,CUDA,m) {

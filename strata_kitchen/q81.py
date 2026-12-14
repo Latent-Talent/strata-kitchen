@@ -49,13 +49,13 @@ def q81_out(x,q):
     return q
 
 
-def q81_moe_out(raw,spec,x,ids,scores,plan,mid,parts,out,xq,hq,*,tile=None):
+def q81_moe_out(raw,spec,x,ids,scores,plan,mid,parts,out,xq,hq,*,tile=None,group32=False):
     spec.validate(raw)
     if tile is None:tile=1 if x.shape[0]==1 else 4
     if not extension_available("packed_q81_moe_out"):
         raise RuntimeError("Q8_1 expert extension unavailable")
     torch.ops.strata_kitchen.packed_q81_moe_out(raw,x,ids,scores,plan,mid,parts,out,xq,hq,
-        tuple(BLOCK_BYTES).index(spec.gate_up_format),tuple(BLOCK_BYTES).index(spec.down_format),tile)
+        tuple(BLOCK_BYTES).index(spec.gate_up_format),tuple(BLOCK_BYTES).index(spec.down_format),tile,group32)
     return out
 
 
