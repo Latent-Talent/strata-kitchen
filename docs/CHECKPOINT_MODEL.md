@@ -65,3 +65,31 @@ Cold forward records native residency and hidden RMS at the first and every tent
 ## Host memory pressure correction
 
 The original constructor assembled all anonymous CPU slabs and copied the PLE table before native GPU admission; Windows could reach 99% RAM while VRAM stayed idle. Use bounded per-layer staging into private temporary U8 safetensors files and the native ComfyUI load_safetensors/TensorFileSlice contract (ComfyUI 9d1abc0, comfy/utils.py:125+, memory_management.py:11+, ops.py:215+). Linux/WSL only: unlink each file after mapping so backing survives only through live mmap/file handles. File-backed weights may still occupy reclaimable file cache. No global cache clearing. Source-specific madvise/fadvise are best-effort. Requires scratch disk approximately the raw model slab size plus 2 GiB free headroom in ComfyUI's actual temp directory (not tmpfs recommended). Native patcher fast_disk=True avoids duplicating resident transfers in pinned RAM unless user configuration overrides native policy. Acquire/check each native slab, log VRAM and host availability, then own the PLE and embedding in CPU RAM. Report nine stages, separate assembly/GPU fault/CPU table timings and progress; cold forward now means first computation after admission, not end-to-end load. All source files read-only. No new CUDA build. Not yet hardware tested; native file mapping lifetime/fast_disk behavior must be verified on installed ComfyUI. This changes loading, not model math or long-context capability.
+
+
+## Prompt-response profile
+
+The connected model passed all nine stages; see qualification/RTX4090-CONNECTED-MODEL.md.
+Default profile prompts loads the same model once then runs actual user text
+and optional two additional prompts. GGUF BPE vocab, merges, token types,
+pretokenizer and embedded chat template reconstructed with tokenizers and
+transformers; qwen4 uses QWEN35 regex and ignore_merges from llama.cpp
+llama-vocab.cpp blob c164d1c4271c7584e47cc215e129c91d7429fa2e. Strict
+vocab ID parity and known five-token prompt check; no remote code or external
+tokenizer downloads. Missing/incompatible metadata fails with JSON.
+No guessed chat template. enable_thinking=False requested through template.
+A 512-token combined prompt/output limit remains. Greedy baseline and K1 MTP
+with width-two target verification, snapshot mutable GDN tensors and preserve
+replace-only conv/KV/PLE histories, restore and replay one guaranteed token
+on reject. Accepted draft refreshed using true target hidden in next draft
+call. Strata reference pinned q4lite/q4_spec.hpp blob 18737d0d9b99d28fd344c3ae60fbf4e2e6917dc0
+and q4_spec.cu fb59e6ab9d1fa74e77a5586ca0a606dc1c0d60cf; q4_mtp.hpp
+16156abff2cd03dd1a8cab746cb0b73b5f0de69e. Unlike Strata GPU prefix commit,
+this first implementation snapshots/replays on CPU-orchestrated steps, not
+the efficient on-device graph. No speculative sampling; optional temperature
+>0 runs additional ordinary sampled generation. Reports actual response,
+prompt IDs, TTFT, prefill/decode rates, per-round verify/rollback times,
+acceptance and token equality. Fast mode can change target arithmetic at
+different batch widths: divergent output is flagged, speedup withheld.
+No quality or independent engine parity claim. Two repeats maximum.
+Python-only, no CUDA rebuild. Existing model benchmark retained.

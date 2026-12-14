@@ -80,21 +80,32 @@ class StrataKitchenCheckpointBenchmark:
             "iterations":("INT",{"default":50,"min":1,"max":200}),
             "repeats":("INT",{"default":3,"min":1,"max":5}),
             "include_fused":("BOOLEAN",{"default":False}),
-            "profile":(["model","components","sequence","isolated"],{"default":"model"}),
+            "profile":(["prompts","model","components","sequence","isolated"],{"default":"prompts"}),
             "bank_limit":("INT",{"default":0,"min":0,"max":256}),
+        },"optional":{
+            "prompt":("STRING",{"default":"Explain why the sky is blue in three short sentences.","multiline":True}),
+            "max_new_tokens":("INT",{"default":64,"min":1,"max":256}),
+            "run_suite":("BOOLEAN",{"default":True}),
+            "temperature":("FLOAT",{"default":0.0,"min":0.0,"max":2.0,"step":0.1}),
         }}
     RETURN_TYPES=("STRING","STRING")
     RETURN_NAMES=("report_path","status")
     FUNCTION="execute"
     CATEGORY="Strata Kitchen/Diagnostics"
     OUTPUT_NODE=True
-    DESCRIPTION="Connected short-context Qwen4 text model, actual GGUF PLE, packed dense/MTP components; sequence tests all expert-bank residency; isolated retains earlier single-bank test. Artificial inputs; not full LLM generation. Use idle ComfyUI."
+    DESCRIPTION="Real chat prompts and greedy/MTP K1 generation; model/components/sequence/isolated retain earlier diagnostic profiles. Short context. Use idle ComfyUI."
     @classmethod
     def IS_CHANGED(cls,**kwargs):
         return float("nan")
-    def execute(self,model_path,layers,iterations,repeats,include_fused,profile="model",bank_limit=0):
+    def execute(self,model_path,layers,iterations,repeats,include_fused,profile="prompts",bank_limit=0,prompt="Explain why the sky is blue in three short sentences.",max_new_tokens=64,run_suite=True,temperature=0.0):
         import folder_paths
-        if profile=="model":
+        if profile=="prompts":
+            from comfy.utils import ProgressBar
+            from .model_benchmark import run_model,PROMPT_STAGES
+            progress=ProgressBar(len(PROMPT_STAGES))
+            path,report=run_model(folder_paths.get_output_directory(),model_path,iterations,repeats,include_fused,progress.update_absolute,
+                                  prompt_options={"prompt":prompt,"max_new":max_new_tokens,"run_suite":run_suite,"temperature":temperature})
+        elif profile=="model":
             from comfy.utils import ProgressBar
             from .model_benchmark import run_model,STAGES
             progress=ProgressBar(len(STAGES))
