@@ -140,7 +140,7 @@ class SlabView:
         # Actual checkpoint timings: Q8_1 wins vocabulary head and larger
         # multi-token matrices; avoid extra quant launch on small decode mats.
         q=None
-        if self.mode=="fast" and (e.shape[1]>=65536 or (len(a)>=4 and e.size>=8*MIB)):
+        if self.mode=="all_q81" or (self.mode in ("fast","group32","fused8","fused16") and (e.shape[1]>=65536 or (len(a)>=4 and e.size>=8*MIB))):
             q=torch.empty(len(a),e.shape[0]//32*36,dtype=torch.uint8,device=a.device)
             q81_out(a,q)
         dense_out(raw,a,out,e.fmt,q)
@@ -156,7 +156,7 @@ class SlabView:
             grouped_out(raw,spec,a,ids,scores,plan,mid,parts,out,tile=1 if t==1 else 4)
         else:
             plan,mid,parts,out,xq,hq=q81_workspace(spec,t,k,a.device)
-            sub=(8 if spec.gate_up_format=="Q4_0" else 16) if t==1 else 0
+            sub={"group32":0,"fused8":8,"fused16":16}.get(self.mode,(8 if spec.gate_up_format=="Q4_0" else 16) if t==1 else 0)
             q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq,group32=True,fused_subwarp=sub)
         return out
 
@@ -169,6 +169,7 @@ class RequestState:
     kv:dict=field(default_factory=dict)
     ple_conv:dict=field(default_factory=dict)
     valid:bool=True
+    trace:object=None
 
 class Qwen4TextModel(torch.nn.Module):
     def __init__(self,ckpt,device,check,host_available,mode="fp32",scratch_dir=None,on_assembly=None):
@@ -176,6 +177,8 @@ class Qwen4TextModel(torch.nn.Module):
         self.device=torch.device("cpu")
         self.compute_device=device
         self.mode=mode
+        self.gdn_mode="step"
+        self.attention_mode="repeat"
         if ckpt.architecture!="qwen4exp" or ckpt.nextn_predict_layers!=1:raise ValueError("Expected qwen4exp with one MTP block")
         reader=ckpt.readers[0];prefix=ckpt.architecture+"."
         def get(key,default=None):
@@ -282,6 +285,13 @@ class Qwen4TextModel(torch.nn.Module):
         return (norm*gate.sigmoid()).mean(1),inject
     def combine(self,h,y,inj):
         return h+y[:,None,:]*(2*inj.sigmoid())[:,:,None]
+    def _trace_conv(self,state,kind,i,x,w,dilation):
+        if state.trace is None:return
+        hist=(w.shape[-1]-1)*dilation
+        old=getattr(state,kind).get(i)
+        if old is None:old=x.new_zeros(hist,x.shape[-1])
+        state.trace[kind][i]=(torch.cat((old,x),0),hist)
+
     def ple(self,v,h,e,state,i):
         key=v.linear("ple_key.weight",e).reshape_as(h)
         value=v.linear("ple_value.weight",e)
@@ -291,7 +301,9 @@ class Qwen4TextModel(torch.nn.Module):
         gate=(dot.sign()*dot.abs().clamp_min(1e-6).sqrt()).sigmoid()
         gated=value[:,None,:]*gate[:,:,None]
         normalized=rms(gated,v.plain("ple_norm_conv.weight").view(self.hc,self.h),self.eps).flatten(1)
-        conv,state.ple_conv[i]=causal_conv(normalized,v.plain("ple_conv1d.weight"),state.ple_conv.get(i),self.ple_dilation)
+        w=v.plain("ple_conv1d.weight")
+        self._trace_conv(state,"ple_conv",i,normalized,w,self.ple_dilation)
+        conv,state.ple_conv[i]=causal_conv(normalized,w,state.ple_conv.get(i),self.ple_dilation)
         return h+gated+F.silu(conv).reshape_as(h)
     def recurrent(self,v,x,state,i):
         t=len(x)
@@ -303,16 +315,24 @@ class Qwen4TextModel(torch.nn.Module):
         beta,alpha=ba.split(self.hv,dim=-1)
         beta=beta.sigmoid()
         gate=F.softplus(alpha+v.plain("ssm_dt.bias"))*v.plain("ssm_a")
-        conv,state.conv[i]=causal_conv(qkv,v.plain("ssm_conv1d.weight"),state.conv.get(i))
+        w=v.plain("ssm_conv1d.weight")
+        self._trace_conv(state,"conv",i,qkv,w,1)
+        conv,state.conv[i]=causal_conv(qkv,w,state.conv.get(i))
         q,k,val=F.silu(conv).split((self.hk*self.ds,self.hk*self.ds,self.hv*self.ds),dim=-1)
         q=q.reshape(t,self.hk,self.ds);k=k.reshape_as(q);val=val.reshape(t,self.hv,self.ds)
         q=q*torch.rsqrt(q.square().sum(-1,keepdim=True)+self.eps)
         k=k*torch.rsqrt(k.square().sum(-1,keepdim=True)+self.eps)
         if i not in state.delta:state.delta[i]=x.new_zeros(self.ds,self.hv,self.ds)
         out=torch.empty_like(val)
-        for j in range(t):
-            gdn_step_out(state.delta[i],q[j].contiguous(),k[j].contiguous(),val[j].contiguous(),
-                         gate[j].contiguous(),beta[j].contiguous(),out[j],pairing="tiled",backend="strata")
+        if self.gdn_mode=="window" or state.trace is not None:
+            trace=x.new_empty((t-1 if state.trace is not None else 0,*state.delta[i].shape))
+            torch.ops.strata_kitchen.gdn_window_out(state.delta[i],q.contiguous(),k.contiguous(),val.contiguous(),
+                gate.contiguous(),beta.contiguous(),out,trace,False,False)
+            if state.trace is not None:state.trace["delta"][i]=trace
+        else:
+            for j in range(t):
+                gdn_step_out(state.delta[i],q[j].contiguous(),k[j].contiguous(),val[j].contiguous(),
+                             gate[j].contiguous(),beta[j].contiguous(),out[j],pairing="tiled",backend="strata")
         out=rms(out,v.plain("ssm_norm.weight"),self.eps)*z.sigmoid()
         return v.linear("ssm_out.weight",out.flatten(1))
     def attention(self,v,x,state,i,positions):
@@ -331,9 +351,14 @@ class Qwen4TextModel(torch.nn.Module):
         if q.shape[1]%k.shape[1]:raise ValueError("Invalid GQA head ratio")
         ratio=q.shape[1]//k.shape[1]
         mask=causal_mask(positions,len(k))
-        y=F.scaled_dot_product_attention(q.transpose(0,1)[None],k.repeat_interleave(ratio,1).transpose(0,1)[None],
-                    val.repeat_interleave(ratio,1).transpose(0,1)[None],attn_mask=mask,dropout_p=0.0,
-                    scale=self.attn_scale or dim**-0.5)[0].transpose(0,1)
+        if self.attention_mode=="gqa":
+            y=F.scaled_dot_product_attention(q.transpose(0,1)[None],k.transpose(0,1)[None],
+                val.transpose(0,1)[None],attn_mask=mask,dropout_p=0.0,scale=self.attn_scale or dim**-0.5,
+                enable_gqa=True)[0].transpose(0,1)
+        else:
+            y=F.scaled_dot_product_attention(q.transpose(0,1)[None],k.repeat_interleave(ratio,1).transpose(0,1)[None],
+                        val.repeat_interleave(ratio,1).transpose(0,1)[None],attn_mask=mask,dropout_p=0.0,
+                        scale=self.attn_scale or dim**-0.5)[0].transpose(0,1)
         return v.linear("attn_output.weight",(y*gate.sigmoid()).flatten(1))
     def ffn(self,v,x):
         prob=v.linear("ffn_gate_inp.weight",x).softmax(-1)
