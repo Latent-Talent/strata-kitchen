@@ -33,6 +33,7 @@ class QualificationFailure(Exception):pass
 
 def configure(model,name):
     model.mode,model.gdn_mode,model.attention_mode=POLICIES[name]
+    model.dense_tile=1;model.fused_gdn=False
 
 def sync(model):
     if model.compute_device.type=="cuda":torch.cuda.synchronize(model.compute_device)
@@ -68,21 +69,47 @@ def commit_prefix(state,start,window,keep,history_size):
     state.tokens=(tokens+list(window[:keep]))[-history_size:]
     state.trace=None
 
-def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix"):
-    if depth not in (1,2,4,8) or commit not in ("prefix","replay"):raise ValueError("Invalid speculative strategy")
+def adaptive_depth(previous):
+    if not previous:return 2
+    last=previous[-3:]
+    if any(r["kept"]==1 for r in last[-2:]):return 1
+    tried=sum(len(r["proposals"]) for r in last)
+    kept=sum(r["kept"]-1 for r in last)
+    if tried and kept==tried and len(last)>=2:return min(8,max(2,2*len(last[-1]["proposals"])))
+    if tried and kept/tried>=0.75:return 4
+    return 2
+
+def prefill_sequence(model,ids,state,check,chunk=256,retain_hidden=True):
+    chunks=[];y=None;h=None
+    cap=min(chunk,model.max_batch)
+    for lo in range(0,len(ids),cap):
+        y,h=model(ids[lo:lo+cap],state,check)
+        if retain_hidden:chunks.append(h)
+    return y,torch.cat(chunks,0) if retain_hidden else h
+
+def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_mode=None,prefill_chunk=512):
+    if depth not in (1,2,4,8,"adaptive") or commit not in ("prefix","replay"):raise ValueError("Invalid speculative strategy")
     if len(ids)<2 or len(ids)+max_new>model.max_context:raise ValueError("Prompt exceeds bounded context")
     if commit=="prefix" and model.gdn_mode!="window":raise ValueError("Prefix commit requires window GDN")
     target=RequestState();draft=RequestState(position=1)
     sync(model);begin=perf_counter()
-    y,h=model(ids,target,check);sync(model)
+    y,h=prefill_sequence(model,ids,target,check,prefill_chunk);sync(model)
     prefill=perf_counter()-begin;first=pick(y)
     ttft=perf_counter()-begin
     result={"rounds":[],"draft_tried":0,"draft_accepted":0,"target_calls":0,"target_token_rows":0,"draft_seed_seconds":0.0}
+    target_mode=model.mode
+    def draft_call(*args):
+        model.mode=draft_mode or target_mode
+        try:return model.draft(*args)
+        finally:model.mode=target_mode
     generated=[];stop=None
     if first in stops:stop=first
     elif max_new==1:generated.append(first)
     else:
-        start=perf_counter();model.draft(ids[1:],h[:-1],draft,check);sync(model)
+        start=perf_counter()
+        cap=min(prefill_chunk,model.max_batch)
+        for lo in range(0,len(ids)-1,cap):draft_call(ids[1+lo:1+lo+cap],h[lo:lo+cap],draft,check)
+        sync(model)
         result["draft_seed_seconds"]=perf_counter()-start
         token=first;prev=h[-1:].contiguous();pending_tokens=[];pending_hidden=[]
         while len(generated)<max_new:
@@ -94,16 +121,17 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix"):
             dt=pending_tokens+[token]
             dh=torch.cat(pending_hidden+[prev],0)
             if draft.position!=target.position-len(pending_tokens):raise QualificationFailure("Draft cache misalignment")
-            dy,dh=model.draft(dt,dh,draft,check)
+            dy,dh=draft_call(dt,dh,draft,check)
             # Only the guaranteed row + refreshed accepted rows are kept
             # in drafter. Chain extra predictions on a throwaway state.
             proposed=pick(dy);chain=fork_state(draft);chain_hidden=dh[-1:].contiguous()
             proposals=[]
-            n=min(depth,max_new-len(generated),model.max_context-target.position-1)
+            requested=adaptive_depth(result["rounds"]) if depth=="adaptive" else depth
+            n=min(requested,max_new-len(generated),model.max_context-target.position-1)
             for j in range(n):
                 proposals.append(proposed)
                 if proposed in stops or j+1==n:break
-                dy,hh=model.draft([proposed],chain_hidden,chain,check)
+                dy,hh=draft_call([proposed],chain_hidden,chain,check)
                 chain_hidden=hh[-1:].contiguous();proposed=pick(dy)
             del chain,chain_hidden,dy,dh
             after_draft=perf_counter()
@@ -137,7 +165,7 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix"):
             prev=vh[keep-1:keep].contiguous();token=next_token
             sync(model)
             result["rounds"].append({"proposals":proposals,"target_predictions":argmax[:len(proposals)],
-                "kept":keep,"draft_ms":(after_draft-start)*1000,"verify_ms":(after_verify-after_draft)*1000,
+                "kept":keep,"requested_depth":requested,"draft_ms":(after_draft-start)*1000,"verify_ms":(after_verify-after_draft)*1000,
                 "commit_ms":(perf_counter()-after_verify)*1000,"wall_ms":(perf_counter()-start)*1000})
             del saved,vy,vh
             if stop is not None:break
