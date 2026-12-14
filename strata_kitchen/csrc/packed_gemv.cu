@@ -174,7 +174,15 @@ void packed_gemv_out_cuda(const at::Tensor& raw, const at::Tensor& x,
  * uses FP32 activations, not the Q8_1 integer-dot contract.
  * Group IDs are expert indices into one leased tensor, not persistent pointers.
  */
-__global__ void build_groups(const int64_t* ids,int32_t* plan,int e,int n) {
+__global__ void build_groups(const int64_t* ids,int32_t* plan,int e,int n,uint8_t* invalid_hq,int qrow) {
+    if(invalid_hq) {
+        for(int i=threadIdx.x;i<n;i+=blockDim.x) {
+            if(ids[i]<0||ids[i]>=e) {
+                int* dst=reinterpret_cast<int*>(invalid_hq+int64_t(i)*qrow);
+                for(int j=0;j<qrow/4;++j) dst[j]=0;
+            }
+        }
+    }
     __shared__ int counts[256], offsets[256];
     int expert=threadIdx.x;
     int count=0;
@@ -315,7 +323,7 @@ void packed_grouped_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const
     const auto stream=c10::cuda::getCurrentCUDAStream(raw.get_device()).stream();
     const unsigned cap=static_cast<unsigned>(std::min(e,t*k));
     const dim3 ggrid(static_cast<unsigned>((f+3)/4),cap),dgrid(static_cast<unsigned>((h+3)/4),cap);
-    build_groups<<<1,256,0,stream>>>(ids.data_ptr<int64_t>(),plan.data_ptr<int32_t>(),int(e),int(t*k));
+    build_groups<<<1,256,0,stream>>>(ids.data_ptr<int64_t>(),plan.data_ptr<int32_t>(),int(e),int(t*k),nullptr,0);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     #define GU(F,B,TILE) grouped_projection<F,B,TILE,true><<<ggrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off)
     #define DOWN(F,B,TILE) grouped_projection<F,B,TILE,false><<<dgrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),mid.data_ptr<float>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off)
@@ -337,6 +345,26 @@ void packed_grouped_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const
  * q8_1_finite.hpp, pinned in docs/Q8_PHASE.md. 32 signed codes, half d/s.
  * Q4_K min correction uses sum of QUANTIZED codes, as upstream vmmq.
  */
+__device__ __forceinline__ void q81_store(float v,uint8_t* dst,int lane) {
+    bool finite=__all_sync(0xffffffff,isfinite(v));
+    float a=fabsf(v),s=v;
+    for(int o=16;o;o>>=1) {
+        a=fmaxf(a,__shfl_xor_sync(0xffffffff,a,o));
+        s+=__shfl_xor_sync(0xffffffff,s,o);
+    }
+    float d=fminf(__fdiv_rn(a,127.f),65504.f);
+    float z=finite&&d>0?roundf(__fdiv_rn(v,d)):0.f;
+    int c=int(fmaxf(-127.f,fminf(127.f,z)));
+    dst[4+lane]=uint8_t(c);
+    if(lane==0) {
+        // Store the two halves as one aligned header, matching upstream
+        // block_q8_1::ds. Avoid four scalar byte stores and half->ushort
+        // extraction (hardware report 20261214: corrupt sum low byte).
+        const float scale=finite?d:__int_as_float(0x7fc00000);
+        const float sum=finite?fmaxf(-65504.f,fminf(65504.f,s)):__int_as_float(0x7fc00000);
+        *reinterpret_cast<__half2*>(dst)=__floats2half2_rn(scale,sum);
+    }
+}
 __global__ void q81_quant(const float* x,uint8_t* q,int64_t rows,int64_t cols,
                           const int64_t* ids,int experts) {
     for(int64_t i=int64_t(blockIdx.x)*blockDim.x+threadIdx.x;i<rows*cols;i+=int64_t(gridDim.x)*blockDim.x) {
@@ -344,25 +372,7 @@ __global__ void q81_quant(const float* x,uint8_t* q,int64_t rows,int64_t cols,
         int64_t row=i/cols;
         bool valid=!ids||(ids[row]>=0&&ids[row]<experts);
         float v=valid?x[i]:0.f;
-        bool finite=__all_sync(0xffffffff,isfinite(v));
-        float a=fabsf(v),s=v;
-        for(int o=16;o;o>>=1) {
-            a=fmaxf(a,__shfl_xor_sync(0xffffffff,a,o));
-            s+=__shfl_xor_sync(0xffffffff,s,o);
-        }
-        float d=fminf(__fdiv_rn(a,127.f),65504.f);
-        float z=finite&&d>0?roundf(__fdiv_rn(v,d)):0.f;
-        int c=int(fmaxf(-127.f,fminf(127.f,z)));
-        uint8_t* dst=q+(i/32)*36;
-        dst[4+lane]=uint8_t(c);
-        if(lane==0) {
-            // Store the two halves as one aligned header, matching upstream
-            // block_q8_1::ds. Avoid four scalar byte stores and half->ushort
-            // extraction (hardware report 20261214: corrupt sum low byte).
-            const float scale=finite?d:__int_as_float(0x7fc00000);
-            const float sum=finite?fmaxf(-65504.f,fminf(65504.f,s)):__int_as_float(0x7fc00000);
-            *reinterpret_cast<__half2*>(dst)=__floats2half2_rn(scale,sum);
-        }
+        q81_store(v,q+(i/32)*36,lane);
     }
 }
 void launch_q81(const float* x,uint8_t* q,int64_t rows,int64_t cols,const int64_t* ids,int e,cudaStream_t stream) {
@@ -573,14 +583,77 @@ __global__ void grouped_q81(const uint8_t* raw,const uint8_t* x,const int32_t* p
     }
 }
 
+
+/* Strata native_gu_swiglu_kernel-inspired gate/up + SwiGLU + Q8_1.
+ * 32 subwarps own 32 output rows. Stage their results in shared memory,
+ * then one warp per entry writes one complete activation block. Explicit
+ * rounded product before quantization; no additional launch or global
+ * intermediate read. Retain mid for diagnostic parity (caller-owned).
+ * SUB=8 or 16 are Ada candidates, not upstream bitwise dot order.
+ */
+template<int F,int B,int TILE,int SUB>
+__global__ void grouped_gu_quant(const uint8_t* raw,const uint8_t* x,const int32_t* plan,
+                float* mid,uint8_t* hq,int e,int k,int64_t h,int64_t f,int64_t stride) {
+    const int group_id=blockIdx.y;
+    if(group_id>=plan[0])return;
+    __shared__ uint32_t grid[512];
+    __shared__ float values[TILE][32];
+    if constexpr(F==2) for(int i=threadIdx.x;i<512;i+=blockDim.x)grid[i]=iq3[i];
+    __syncthreads();
+    const int lane=threadIdx.x&(SUB-1),r=threadIdx.x/SUB;
+    const int64_t row=int64_t(blockIdx.x)*32+r,rb=h/256*B,ab=h/32*36;
+    // f is a multiple of 256, so every launched block is complete.
+    const int32_t* groups=plan+1;
+    const int32_t* starts=groups+e;
+    const int32_t* entries=starts+e+1;
+    const uint8_t* blob=raw+int64_t(groups[group_id])*stride;
+    const uint8_t* wr=blob+row*rb;
+    const uint8_t* ur=blob+(f+row)*rb;
+    for(int first=starts[group_id];first<starts[group_id+1];first+=TILE) {
+        const int n=min(TILE,starts[group_id+1]-first);
+        int ent[TILE]={};
+        const uint8_t* a[TILE]={};
+        float s[TILE]={},u[TILE]={};
+        #pragma unroll
+        for(int t=0;t<TILE;++t)if(t<n) {
+            ent[t]=entries[first+t];
+            a[t]=x+int64_t(ent[t]/k)*ab;
+        }
+        const int g=lane&7;
+        for(int64_t b=lane>>3;b<h/256;b+=SUB/8)
+            full_group_dot<F,TILE,true>(wr+b*B,ur+b*B,g,a,n,b,grid,s,u);
+        #pragma unroll
+        for(int t=0;t<TILE;++t)if(t<n) {
+            for(int d=SUB/2;d;d>>=1) {
+                s[t]+=__shfl_down_sync(0xffffffff,s[t],d,SUB);
+                u[t]+=__shfl_down_sync(0xffffffff,u[t],d,SUB);
+            }
+            if(lane==0) {
+                const float v=__fmul_rn(s[t]/(1.f+expf(-s[t])),u[t]);
+                values[t][r]=v;
+                mid[int64_t(ent[t])*f+row]=v;
+            }
+        }
+        __syncthreads();
+        const int warp=threadIdx.x>>5,wl=threadIdx.x&31;
+        if(warp<n) {
+            uint8_t* dst=hq+(int64_t(ent[warp])*(f/32)+blockIdx.x)*36;
+            q81_store(values[warp][wl],dst,wl);
+        }
+        // Prevent the next tile overwriting shared values still read by warps.
+        __syncthreads();
+    }
+}
+
 void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at::Tensor& ids,
                         const at::Tensor& scores,at::Tensor plan,at::Tensor mid,at::Tensor parts,at::Tensor out,at::Tensor xq,at::Tensor hq,
-                        int64_t gu_fmt,int64_t down_fmt,int64_t tile,bool group32) {
+                        int64_t gu_fmt,int64_t down_fmt,int64_t tile,bool group32,int64_t fused_subwarp) {
     const auto dev=raw.device();
     check(raw,dev,at::kByte);check(x,dev,at::kFloat);check(ids,dev,at::kLong);
     check(scores,dev,at::kFloat);check(plan,dev,at::kInt);check(mid,dev,at::kFloat);
     check(parts,dev,at::kFloat);check(out,dev,at::kFloat);check(xq,dev,at::kByte);check(hq,dev,at::kByte);
     TORCH_CHECK(gu_fmt>=0&&gu_fmt<=2&&down_fmt>=0&&down_fmt<=2&&(tile==1||tile==4),"Invalid packed formats or tile");
+    TORCH_CHECK((fused_subwarp==0||fused_subwarp==8||fused_subwarp==16)&&(!fused_subwarp||group32),"Fused quantization requires group32 and subwarp 8 or 16");
     TORCH_CHECK(raw.dim()==2&&x.dim()==2&&ids.dim()==2&&scores.dim()==2&&plan.dim()==1&&mid.dim()==3&&parts.dim()==3&&out.dim()==2,
                 "Invalid routed dimensions");
     const int64_t e=raw.size(0),t=x.size(0),h=x.size(1),k=ids.size(1),f=mid.size(2);
@@ -606,7 +679,7 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
     const auto stream=c10::cuda::getCurrentCUDAStream(raw.get_device()).stream();
     const unsigned cap=static_cast<unsigned>(std::min(e,t*k));
     const dim3 ggrid(static_cast<unsigned>((f+3)/4),cap),dgrid(static_cast<unsigned>((h+3)/4),cap);
-    build_groups<<<1,256,0,stream>>>(ids.data_ptr<int64_t>(),plan.data_ptr<int32_t>(),int(e),int(t*k));
+    build_groups<<<1,256,0,stream>>>(ids.data_ptr<int64_t>(),plan.data_ptr<int32_t>(),int(e),int(t*k),fused_subwarp?hq.data_ptr<uint8_t>():nullptr,int(f/32*36));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     launch_q81(x.data_ptr<float>(),xq.data_ptr<uint8_t>(),t,h,nullptr,0,stream);
     #define GU(F,B,TILE,GROUP32) grouped_q81<F,B,TILE,true,GROUP32><<<ggrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off)
@@ -615,9 +688,17 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
         C10_CUDA_KERNEL_LAUNCH_CHECK(); \
         launch_q81(mid.data_ptr<float>(),hq.data_ptr<uint8_t>(),t*k,f,ids.data_ptr<int64_t>(),int(e),stream); \
         if(down_fmt==0) {DOWN(0,144,TILE,GROUP32);} else if(down_fmt==1) {DOWN(1,136,TILE,GROUP32);} else {DOWN(2,110,TILE,GROUP32);}
-    if(group32) {if(tile==1) {RUN(1,true)} else {RUN(4,true)}}
+    #define FGU(F,B,TILE,SUB) grouped_gu_quant<F,B,TILE,SUB><<<dim3(static_cast<unsigned>(f/32),cap),32*SUB,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),hq.data_ptr<uint8_t>(),int(e),int(k),h,f,stride)
+    #define FRUN(TILE,SUB) if(gu_fmt==0) {FGU(0,144,TILE,SUB);} else if(gu_fmt==1) {FGU(1,136,TILE,SUB);} else {FGU(2,110,TILE,SUB);} \
+        C10_CUDA_KERNEL_LAUNCH_CHECK(); \
+        if(down_fmt==0) {DOWN(0,144,TILE,true);} else if(down_fmt==1) {DOWN(1,136,TILE,true);} else {DOWN(2,110,TILE,true);}
+    if(fused_subwarp==8) {if(tile==1) {FRUN(1,8)} else {FRUN(4,8)}}
+    else if(fused_subwarp==16) {if(tile==1) {FRUN(1,16)} else {FRUN(4,16)}}
+    else if(group32) {if(tile==1) {RUN(1,true)} else {RUN(4,true)}}
     else {if(tile==1) {RUN(1,false)} else {RUN(4,false)}}
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    #undef FRUN
+    #undef FGU
     #undef RUN
     #undef GU
     #undef DOWN
@@ -630,7 +711,7 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
 TORCH_LIBRARY_FRAGMENT(strata_kitchen,m) {
     m.def("packed_gemv_out(Tensor raw, Tensor x, Tensor(a!) out, int format) -> ()");
     m.def("q81_out(Tensor x, Tensor(a!) q) -> ()");
-    m.def("packed_q81_moe_out(Tensor raw, Tensor x, Tensor ids, Tensor scores, Tensor(a!) plan, Tensor(b!) mid, Tensor(c!) parts, Tensor(d!) out, Tensor(e!) xq, Tensor(f!) hq, int gu_fmt, int down_fmt, int tile, bool group32=False) -> ()");
+    m.def("packed_q81_moe_out(Tensor raw, Tensor x, Tensor ids, Tensor scores, Tensor(a!) plan, Tensor(b!) mid, Tensor(c!) parts, Tensor(d!) out, Tensor(e!) xq, Tensor(f!) hq, int gu_fmt, int down_fmt, int tile, bool group32=False, int fused_subwarp=0) -> ()");
     m.def("packed_grouped_moe_out(Tensor raw, Tensor x, Tensor ids, Tensor scores, Tensor(a!) plan, Tensor(b!) mid, Tensor(c!) parts, Tensor(d!) out, int gu_fmt, int down_fmt, int tile) -> ()");
 }
 TORCH_LIBRARY_IMPL(strata_kitchen,CUDA,m) {
