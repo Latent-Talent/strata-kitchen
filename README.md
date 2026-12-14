@@ -1,6 +1,6 @@
 # Strata Kitchen
 
-**Status: Phase 3 packed computation prototype — standalone SM89 CUDA MoE reduction and Gated DeltaNet, and initial headless and live native AIMDO integration qualified on RTX 4090. New Q4_K/IQ4_XS/IQ3_S packed matvec and byte-preserving storage are implemented; hardware qualification pending. Opt-in diagnostics; no automatic model acceleration.**
+**Status: Phase 4 grouped routed expert prototype — standalone SM89 CUDA MoE reduction and Gated DeltaNet, and initial headless and live native AIMDO integration qualified on RTX 4090. Phase 3 packed matvec and native lease hardware qualification passed; Strata-layout grouped routed MoE implemented, hardware qualification pending. Opt-in diagnostics; no automatic model acceleration.**
 
 An optional, in-process ComfyUI acceleration extension combining selected Strata CUDA algorithms and kernels with Comfy Kitchen's operation dispatch and ComfyUI's model/state memory management. First target: Qwen4-35B-A3B on NVIDIA Ada SM89 (RTX 4090, 24 GiB), then other native LLM architectures. The project is independent of Latent-Talent/ComfyUI-Native-LLM-API and its Qwen4 development branch.
 

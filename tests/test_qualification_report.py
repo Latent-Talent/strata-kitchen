@@ -72,7 +72,8 @@ def test_benchmark_rejects_wrong_allocator(monkeypatch):
 @pytest.mark.parametrize("profile,mode,count", [
     ("packed_phase3", "both_standalone", 7), ("packed_phase3", "active_only", 5),
     ("baseline", "both_standalone", 11), ("baseline", "active_only", 8),
-    ("full", "both_standalone", 17), ("full", "active_only", 12),
+    ("routed_phase4", "both_standalone", 7), ("routed_phase4", "active_only", 5),
+    ("full", "both_standalone", 23), ("full", "active_only", 16),
 ])
 def test_profile_stage_counts(profile, mode, count):
     assert q.stage_count(profile, mode) == count

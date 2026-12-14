@@ -180,16 +180,18 @@ def _overall(stages):
 
 
 def stage_count(profile, allocator_mode):
-    if profile not in ("packed_phase3", "baseline", "full"):
+    if profile not in ("routed_phase4", "packed_phase3", "baseline", "full"):
         raise ValueError("Invalid qualification profile")
     if allocator_mode not in ("both_standalone", "active_only"):
         raise ValueError("Invalid allocator mode")
     n = 2 if allocator_mode == "both_standalone" else 1
-    return 1 + (4 + 3*n if profile != "packed_phase3" else 0) + (2 + 2*n if profile != "baseline" else 0)
+    return (1 + (4 + 3*n if profile in ("baseline", "full") else 0)
+            + (2 + 2*n if profile in ("packed_phase3", "full") else 0)
+            + (2 + 2*n if profile in ("routed_phase4", "full") else 0))
 
 
 def run_report(output_dir, *, cycles=3, iterations=200, repeats=5,
-               allocator_mode="both_standalone", profile="packed_phase3", progress=None):
+               allocator_mode="both_standalone", profile="routed_phase4", progress=None):
     """Run existing qualification against this process and isolated Torch workers.
 
     No real checkpoint is loaded; native admission may evict idle models.
@@ -204,20 +206,22 @@ def run_report(output_dir, *, cycles=3, iterations=200, repeats=5,
     if not 1 <= cycles <= 10 or not 10 <= iterations <= 2000 or not 1 <= repeats <= 10:
         raise ValueError("Invalid qualification settings")
     total_stages = stage_count(profile, allocator_mode)
-    packed = profile != "baseline"
-    baseline = profile != "packed_phase3"
+    packed = profile in ("packed_phase3", "full")
+    baseline = profile in ("baseline", "full")
+    routed = profile in ("routed_phase4", "full")
 
     directory = Path(output_dir) / "strata-kitchen"
     directory.mkdir(parents=True, exist_ok=True)
     filename = "qualification-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8] + ".json"
     path = directory / filename
-    report = {"schema": "strata-kitchen-qualification-v2", "status": "running",
+    report = {"schema": "strata-kitchen-qualification-v3", "status": "running",
               "started_utc": _now(), "settings": {"cycles": cycles, "iterations": iterations,
               "repeats": repeats, "allocator_mode": allocator_mode, "profile": profile},
               "scope": {"native": "actual running ComfyUI, active allocator only",
                         "standalone": "isolated Torch workers; no second AIMDO initialization",
                         "limitations": "synthetic operators and memory tests, not LLM throughput or concurrent/forced-pressure qualification",
-                        "packed": "Q4_K/IQ4_XS/IQ3_S byte-exact storage, fused same-bank GEMV and native packed lease"},
+                        "packed": "Q4_K/IQ4_XS/IQ3_S byte-exact storage, fused same-bank GEMV and native packed lease",
+                        "routed": "Strata-style compact grouped expert FP32 activation control implementation, not upstream Q8_1"},
               "environment": {"python": sys.version, "platform": platform.platform(),
                               "torch": str(torch.__version__), "torch_cuda": torch.version.cuda,
                               "comfy_commit": _revision(Path(mm.__file__).resolve().parents[1]),
@@ -326,6 +330,7 @@ def run_report(output_dir, *, cycles=3, iterations=200, repeats=5,
                     if native_ready and cpu_ready and gpu_ready.get(active, False):
                         native_ready = stage("live_" + suite, native) == "passed"
                     else:
+                        native_ready = False
                         stage("live_" + suite, lambda: {"status": "inconclusive",
                               "reason": "Preflight, CPU, active CUDA tests or earlier live native stage did not pass"})
             if packed:
@@ -348,10 +353,37 @@ def run_report(output_dir, *, cycles=3, iterations=200, repeats=5,
                     return {**result, "allocator": active, "process": "running_comfyui",
                             "before": before, "after": after}
                 if native_ready and packed_cpu_ready and packed_gpu_ready.get(active, False):
-                    stage("live_packed_bank", native_packed)
+                    native_ready = stage("live_packed_bank", native_packed) == "passed"
                 else:
+                    native_ready = False
                     stage("live_packed_bank", lambda: {"status": "inconclusive",
                           "reason": "Preflight, packed correctness, or earlier live native stage did not pass"})
+            if routed:
+                routed_cpu_ready = stage("routed_cpu_tests", lambda: _pytest(
+                    None, None, check, ("tests/test_routed.py", "tests/test_qualification_report.py"))) == "passed"
+                routed_gpu_ready = {}
+                for allocator in allocators:
+                    routed_gpu_ready[allocator] = stage(
+                        allocator + "_routed_cuda_tests",
+                        lambda a=allocator: child_guard(
+                            lambda: _pytest(a, library, check, ("tests/test_routed_cuda.py",)))) == "passed"
+                    stage(allocator + "_benchmark_routed",
+                          lambda a=allocator: child_guard(
+                              lambda: _benchmark("routed", a, library, iterations, repeats, check))
+                          if routed_cpu_ready and routed_gpu_ready[a] else {"status": "inconclusive",
+                              "reason": "Routed CPU or CUDA correctness tests did not pass"})
+                def native_routed():
+                    from .routed_probe import run_routed_probe
+                    before = _memory(torch, device, mm)
+                    result = run_routed_probe(cycles)
+                    after = _memory(torch, device, mm)
+                    return {**result, "allocator": active, "process": "running_comfyui",
+                            "before": before, "after": after}
+                if native_ready and routed_cpu_ready and routed_gpu_ready.get(active, False):
+                    stage("live_routed_bank", native_routed)
+                else:
+                    stage("live_routed_bank", lambda: {"status": "inconclusive",
+                          "reason": "Preflight, routed correctness, or earlier live native stage did not pass"})
             report["after"] = _memory(torch, device, mm)
         report["status"] = _overall(report["stages"]) if len(report["stages"]) == total_stages else "inconclusive"
     except Exception as exc:

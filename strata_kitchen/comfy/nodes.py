@@ -42,7 +42,7 @@ class StrataKitchenQualification:
             "iterations": ("INT", {"default": 200, "min": 10, "max": 2000}),
             "repeats": ("INT", {"default": 5, "min": 1, "max": 10}),
             "allocator_mode": (["both_standalone", "active_only"],),
-            "profile": (["packed_phase3", "baseline", "full"], {"default": "packed_phase3"}),
+            "profile": (["routed_phase4", "packed_phase3", "baseline", "full"], {"default": "routed_phase4"}),
         }}
 
     RETURN_TYPES = ("STRING", "STRING")
@@ -50,14 +50,14 @@ class StrataKitchenQualification:
     FUNCTION = "execute"
     CATEGORY = "Strata Kitchen/Diagnostics"
     OUTPUT_NODE = True
-    DESCRIPTION = ("Run the new packed format/kernel qualification or baseline/full regression. "
+    DESCRIPTION = ("Run grouped routed expert qualification or prior packed/baseline/full regression. "
                    "Saves one JSON report. Use an idle workflow; native admission can evict idle models.")
 
     @classmethod
     def IS_CHANGED(cls, **kwargs):
         return float("nan")
 
-    def execute(self, cycles, iterations, repeats, allocator_mode, profile="packed_phase3"):
+    def execute(self, cycles, iterations, repeats, allocator_mode, profile="routed_phase4"):
         import folder_paths
         from comfy.utils import ProgressBar
         from .qualification import run_report, stage_count

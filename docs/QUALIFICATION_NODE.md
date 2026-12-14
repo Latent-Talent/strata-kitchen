@@ -1,6 +1,6 @@
 # One-run test and benchmark node
 
-Add **Strata Kitchen — Test & Benchmark** from Strata Kitchen/Diagnostics to an otherwise empty workflow. Queue it once while no other generation or GPU-heavy process is running. Default cycles=3, iterations=200, repeats=5, allocator_mode=both_standalone, profile=packed_phase3. Rebuild the CUDA extension after updating to Phase 3, with ComfyUI stopped. It is an output node and never caches the diagnostic result.
+Add **Strata Kitchen — Test & Benchmark** from Strata Kitchen/Diagnostics to an otherwise empty workflow. Queue it once while no other generation or GPU-heavy process is running. Default cycles=3, iterations=200, repeats=5, allocator_mode=both_standalone, profile=routed_phase4. Rebuild the CUDA extension after updating to Phase 4, with ComfyUI stopped. It is an output node and never caches the diagnostic result.
 
 The node writes a single qualification-*.json under the configured ComfyUI output directory in strata-kitchen/. The absolute path is logged and returned as STRING together with overall status. Upload only that file, even on failure. Atomic checkpoints update the same file after each stage and on interruption. Logs, test counts, benchmark JSON, native telemetry, errors, source commits, library SHA256 and environment information are embedded. No separate report files persist. Child stdout/stderr are capped at 256 KiB each with truncation flagged.
 
@@ -18,9 +18,9 @@ Independent standalone failures are recorded and remaining independent workers r
 
 The maintainer successfully ran the node on RTX 4090: all 11 stages passed, 58 CPU tests, 30 CUDA tests per allocator, 23.72 s total. See [live qualification](qualification/RTX4090-PHASE2-LIVE.md). This verifies the successful workflow path; cancellation and failure behavior in the full server remain unqualified.
 
-## Packed Phase 3 profile (default)
+## Packed Phase 3 profile
 
-Seven stages with both standalone allocators; five with active_only. No repetition of the earlier baseline tests. Full runs both profiles with shared preflight (17 or 12 stages).
+Seven stages with both standalone allocators; five with active_only. No repetition of the earlier baseline tests. Full runs all three profiles with shared preflight (23 or 16 stages).
 
 - Runtime preflight verifies the rebuilt extension, including packed_gemv_out.
 - CPU: scalar oracle vs vectorized dequantization, known blocks, packed tensor validation, safetensors byte-preserving round trip for Q4_K, IQ4_XS and IQ3_S.
@@ -31,3 +31,7 @@ The fused operator directly decodes each GGML block during FP32 dot products wit
 
 Rebuild command (with ComfyUI stopped): activate the existing ComfyUI venv in the Strata Kitchen checkout and run python -m strata_kitchen.build. Restart, select packed_phase3 on the existing Test & Benchmark node, queue once, upload the single qualification JSON. No changes to model files.
 
+
+## Routed Phase 4 profile (default)
+
+Seven stages (five active_only). Runtime preflight, routed CPU reference and profile runner tests, two isolated allocator CUDA correctness suites and matched grouped expert benchmarks, live mixed-format packed bank with native cast/reclamation. See [Phase 4](PHASE_4.md) for pinned Strata source references and deliberate deviations. The three providers measured are previous sequential packed GEMV calls, grouped tile1 and grouped tile4. No rerun of previously qualified baseline/packed tests unless full is selected. The new CUDA operator must be rebuilt and the server restarted. Upload one JSON report as before. Q8_1, real checkpoints and end-to-end throughput remain unqualified.

@@ -18,3 +18,7 @@ The initial CUDA weighted expert reduction is a narrow adaptation of Strata's or
 ## Packed format reference and CUDA prototype
 
 GGML block layouts and codebooks from Strata commit 68d642db54d4e41054f74ff09d9d173dbcaa446d, vendored strata-ggml ggml/src/ggml-common.h (blob 1dbbe326d0fc6a5ce8a86d237cb94901340443af), and ggml/src/ggml-quants.c. The IQ3_S grid and IQ4_XS nonlinear values are included verbatim. See GGML-MIT.txt for copyright and license. Python and warp-per-output-row CUDA implementations are local adaptations of those format contracts, not the upstream optimized Strata expert GEMV. No full ggml runtime dependency.
+
+## Grouped routed expert design
+
+See [PHASE_4.md](../docs/PHASE_4.md) for pinned Strata NativeExpertLayout and native_gu_multi_kernel references. Local CUDA adaptation uses compact index-based grouping, shared IQ codebooks and four-entry FP32 weight reuse; not an upstream Q8_1 vecdot port. The existing ggml MIT codebook notices apply.
