@@ -78,9 +78,9 @@ class StrataKitchenCheckpointBenchmark:
             "model_path":("STRING",{"default":"~/ComfyUI/models/LLM/Qwen4-Unbound/IQ4_XS/Qwen4-35B-A3B-Unbound-IQ4_XS-00001-of-00002.gguf"}),
             "layers":("STRING",{"default":"auto"}),
             "iterations":("INT",{"default":50,"min":1,"max":200}),
-            "repeats":("INT",{"default":3,"min":1,"max":5}),
-            "include_fused":("BOOLEAN",{"default":False}),
-            "profile":(["prompts","model","components","sequence","isolated"],{"default":"prompts"}),
+            "repeats":("INT",{"default":2,"min":1,"max":5}),
+            "include_fused":("BOOLEAN",{"default":True}),
+            "profile":(["comprehensive","quick","exhaustive","prompts","model","components","sequence","isolated"],{"default":"comprehensive"}),
             "bank_limit":("INT",{"default":0,"min":0,"max":256}),
         },"optional":{
             "prompt":("STRING",{"default":"Explain why the sky is blue in three short sentences.","multiline":True}),
@@ -93,18 +93,19 @@ class StrataKitchenCheckpointBenchmark:
     FUNCTION="execute"
     CATEGORY="Strata Kitchen/Diagnostics"
     OUTPUT_NODE=True
-    DESCRIPTION="Real chat prompts and greedy/MTP K1 generation; model/components/sequence/isolated retain earlier diagnostic profiles. Short context. Use idle ComfyUI."
+    DESCRIPTION="Load once, qualify packed execution, GDN windows, chunked prefill, MTP K1/2/4/8 and prefix commit. Comprehensive default. Short context; use idle ComfyUI."
     @classmethod
     def IS_CHANGED(cls,**kwargs):
         return float("nan")
-    def execute(self,model_path,layers,iterations,repeats,include_fused,profile="prompts",bank_limit=0,prompt="Explain why the sky is blue in three short sentences.",max_new_tokens=64,run_suite=True,temperature=0.0):
+    def execute(self,model_path,layers,iterations,repeats,include_fused,profile="comprehensive",bank_limit=0,prompt="Explain why the sky is blue in three short sentences.",max_new_tokens=64,run_suite=True,temperature=0.0):
         import folder_paths
-        if profile=="prompts":
+        if profile in ("quick","comprehensive","exhaustive","prompts"):
             from comfy.utils import ProgressBar
             from .model_benchmark import run_model,PROMPT_STAGES
             progress=ProgressBar(len(PROMPT_STAGES))
-            path,report=run_model(folder_paths.get_output_directory(),model_path,iterations,repeats,include_fused,progress.update_absolute,
-                                  prompt_options={"prompt":prompt,"max_new":max_new_tokens,"run_suite":run_suite,"temperature":temperature})
+            options={"prompt":prompt,"max_new":max_new_tokens,"run_suite":run_suite,"temperature":temperature}
+            if profile!="prompts":options["profile"]=profile
+            path,report=run_model(folder_paths.get_output_directory(),model_path,iterations,repeats,include_fused,progress.update_absolute,prompt_options=options)
         elif profile=="model":
             from comfy.utils import ProgressBar
             from .model_benchmark import run_model,STAGES

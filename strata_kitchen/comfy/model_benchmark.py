@@ -127,9 +127,14 @@ def run_model(output_dir,model_path,iterations=50,repeats=3,include_fused=False,
         done()
         if prompt_options is not None:
             stage("prompt_responses")
-            from .prompt_benchmark import run_prompts
-            run_prompts(model,tokenizer,stops,**prompt_options,repeats=repeats,include_fast=include_fused,
-                        check=check,save=save,report=report,snapshot=lambda:_snapshot(patcher,device))
+            if "profile" in prompt_options:
+                from .autonomous_benchmark import run_autonomous
+                run_autonomous(model,tokenizer,stops,**prompt_options,repeats=repeats,include_fast=include_fused,
+                    check=check,save=save,report=report,snapshot=lambda:_snapshot(patcher,device),guard=lambda:_check_pending(mm,pending))
+            else:
+                from .prompt_benchmark import run_prompts
+                run_prompts(model,tokenizer,stops,**prompt_options,repeats=repeats,include_fast=include_fused,
+                            check=check,save=save,report=report,snapshot=lambda:_snapshot(patcher,device))
             _check_pending(mm,pending)
         else:
             stage("cold_forward")
@@ -228,7 +233,7 @@ def run_model(output_dir,model_path,iterations=50,repeats=3,include_fused=False,
         patcher=None;model=None;gc.collect();synchronize()
         report["after"]=_memory(torch,device,mm)
         if report["after"]["loaded_model_count"] or report["after"]["pending_vbar_casts"]:raise RuntimeError("Native cleanup incomplete")
-        report["status"]="passed";done()
+        report["status"]="partial" if not report.get("autonomous",{}).get("complete",True) else "passed";done()
     except Exception as exc:
         report.update(status="failed",error=str(exc),traceback=traceback.format_exc())
         if current:current.update(status="failed",finished_utc=_now(),error=str(exc))

@@ -95,3 +95,29 @@ No quality or independent engine parity claim. Two repeats maximum.
 Python-only, no CUDA rebuild. Existing model benchmark retained.
 
 Prompt outputs are also emitted in the node UI and console. CPU toy-model regressions exercise mutable-state rollback, accepted-prefix refresh and accepted EOS, independent of the GPU model. Actual tokenizer and speculative generation still require hardware qualification.
+
+
+## Autonomous qualification
+Default Comprehensive profile: load the actual checkpoint once, two repeats,
+64 output tokens, include_fused=true, run_suite=true, temperature=0.
+Quick and Exhaustive profiles selectable. New SM89 gdn_window_out keeps
+state in registers across 1..512 rows, optional caller-owned snapshots
+for at most nine rows. Same qualified warp math as gdn_step_out. Test
+16 combinations of lengths/layouts/pairings, then forced prefix commits
+1..4 against independent replay. Strata pinned q4_gdn.cu blob
+4ada66701d499cc9dc3e277749732a9d28867724 (gdn_verify/gdn_commit_dev)
+and q4_spec.hpp 18737d0d9b99d28fd344c3ae60fbf4e2e6917dc0 (accept/refresh).
+Local adaptation snapshots intermediate GDN state and slices histories/KV;
+no device-controlled commit or graph over native leases. More snapshot
+traffic than upstream, measured against replay. Multi-depth MTP uses
+true accepted-prefix hidden refresh; checks exact greedy output and stop.
+Screen full-group/fused8/fused16/all-Q8_1, GQA, original step and new
+window GDN; compare prefill chunks with FP32 reference, record per-layer
+CUDA event intervals and host enqueue time. Per-case peak Torch allocations
+and native residency, immediate JSON checkpoint. Recover only explicit
+qualification failures, assertions, and input ValueError; unknown runtime,
+CUDA, lease, and cancellation errors abort rather than reuse invalid state.
+Ranking eligibility requires exact matched output and complete repeats.
+Long-context QSA, graph replay over leased weights, external reference
+engine logits, and speculative sampling explicitly deferred. Rebuild
+required for GDN op. No change to installed ComfyUI or allocator.
