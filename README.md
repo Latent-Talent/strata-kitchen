@@ -1,6 +1,6 @@
 # Strata Kitchen
 
-**Status: Phase 1 prototype — 2026-12-13. Standalone CPU reference and experimental SM89 CUDA MoE reduction and Gated DeltaNet bridges; RTX 4090 standalone qualification passed under both allocators; native integration pending.**
+**Status: Phase 2 prototype — standalone SM89 CUDA MoE reduction and Gated DeltaNet, and initial headless native AIMDO integration qualified on RTX 4090. Opt-in diagnostics; no automatic model acceleration.**
 
 An optional, in-process ComfyUI acceleration extension combining selected Strata CUDA algorithms and kernels with Comfy Kitchen's operation dispatch and ComfyUI's model/state memory management. First target: Qwen4-35B-A3B on NVIDIA Ada SM89 (RTX 4090, 24 GiB), then other native LLM architectures. The project is independent of Latent-Talent/ComfyUI-Native-LLM-API and its Qwen4 development branch.
 
@@ -57,4 +57,4 @@ A self-contained SM89 kernel proof with an existing native equivalent or a refer
 
 ## Installation
 
-The Phase 1 development branch contains a standalone Torch operator prototype, not an installable ComfyUI node. See [Phase 1 build and qualification](docs/PHASE_1.md). No dependency installers, binaries or model weights are shipped. No ComfyUI integration or automatic acceleration yet.
+The Phase 2 development branch registers opt-in diagnostic nodes. Build the extension explicitly with the existing ComfyUI environment; see [Phase 1 build](docs/PHASE_1.md), [native integration](docs/PHASE_2.md) and [one-run Test & Benchmark node](docs/QUALIFICATION_NODE.md). No dependency installers, binaries or model weights are shipped. No automatic acceleration yet.

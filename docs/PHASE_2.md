@@ -37,3 +37,7 @@ Both headless writable-state stages passed on RTX 4090 with AIMDO enabled and Mo
 ## Full headless hardware qualification update
 
 All six initial headless stages passed on the installed ComfyUI with AIMDO enabled, across both allocators. The remaining weight and lease tests are no longer outstanding. All 18 weight and six state unload cycles recovered exactly 32 MiB of driver free memory. Both Strata weight probes returned to their pre-probe driver free baselines and zero live Torch bytes. See [complete headless qualification](qualification/RTX4090-PHASE2-HEADLESS.md). Proceed to packed operator development; preserve the remaining production integration gates. Custom node installation is not required for the next standalone tests.
+
+## One-run workflow qualification
+
+See [Test & Benchmark node](QUALIFICATION_NODE.md). It consolidates standalone CPU/CUDA tests, both standalone allocator benchmarks, and live native integration checks into one output JSON file. No separate upload of individual reports is needed.

@@ -1,4 +1,4 @@
-"""Native integration experiments, run only in isolated qualification workers."""
+"""Native integration diagnostics for isolated workers or explicit idle workflow node."""
 from pathlib import Path
 
 import torch
@@ -101,6 +101,7 @@ def leases(cycles):
             records.append({"case": "exception_after_launch" if launch_first else "exception_before_launch",
                             "parity_after_recovery": True})
         for i in range(cycles):
+            mm.throw_exception_if_processing_interrupted()
             records.append({"case": "model_and_clone_switch", "cycle": i + 1,
                             "clone": compute(clone, refs[0]),
                             "other": compute(pb, refs[1]),
@@ -154,6 +155,7 @@ def state(cycles):
             return [self.recurrent], []
 
     for i in range(cycles):
+        mm.throw_exception_if_processing_interrupted()
         # A new native state snapshot is loaded from the previous CPU
         # snapshot on every cycle. This exercises actual file-backed
         # writable state, not a retained private GPU tensor.
