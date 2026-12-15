@@ -64,6 +64,14 @@ def select_tokens(qi,pooled,counts,budget):
     valid=torch.cat((valid,tail<count[:,None]),1)
     return ids.clamp(max=max(counts)-1),valid
 
+def select_native(qi,pooled,first,budget):
+    width=min(budget,(first+len(qi)-1)//4*4)+3
+    ids=torch.empty((len(qi),width),device=qi.device,dtype=torch.long)
+    valid=torch.empty_like(ids,dtype=torch.bool)
+    scores=qi.new_empty((len(qi),len(pooled)))
+    torch.ops.strata_kitchen.qsa_select_out(qi.contiguous(),pooled.contiguous(),scores,ids,valid,first,budget)
+    return ids,valid
+
 def sparse_attention(q,k,v,qi,pooled,budget,scale,query_tile=4,indexed_cuda=False):
     """Gather only selected KV tokens, without repeating them per query head.
 
@@ -76,7 +84,9 @@ def sparse_attention(q,k,v,qi,pooled,budget,scale,query_tile=4,indexed_cuda=Fals
     outputs=[]
     for lo in range(0,len(q),query_tile):
         hi=min(len(q),lo+query_tile)
-        ids,valid=select_tokens(qi[lo:hi],pooled,list(range(start+lo+1,start+hi+1)),budget)
+        if indexed_cuda and hasattr(torch.ops.strata_kitchen,'qsa_select_out'):
+            ids,valid=select_native(qi[lo:hi],pooled,start+lo+1,budget)
+        else:ids,valid=select_tokens(qi[lo:hi],pooled,list(range(start+lo+1,start+hi+1)),budget)
         if indexed_cuda:
             qq=q[lo:hi].contiguous()
             out=torch.empty_like(qq)

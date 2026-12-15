@@ -20,7 +20,7 @@ def build(build_dir):
     return load(
         name="strata_kitchen_cuda",
         sources=[str(Path(__file__).resolve().parent / "csrc" / name)
-                 for name in ("moe_combine.cu", "gdn_step.cu", "packed_gemv.cu", "hyperconnection.cu", "qsa_indexed.cu")],
+                 for name in ("moe_combine.cu", "gdn_step.cu", "packed_gemv.cu", "hyperconnection.cu", "qsa_indexed.cu", "qsa_select.cu")],
         extra_cuda_cflags=["-O3"],
         with_cuda=True,
         is_python_module=False,
