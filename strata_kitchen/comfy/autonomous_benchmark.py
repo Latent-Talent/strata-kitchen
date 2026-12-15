@@ -50,15 +50,24 @@ def begin_trace(state):
     state.trace={"delta":{},"conv":{},"ple_conv":{}}
     return state.position,list(state.tokens)
 
-def commit_prefix(state,start,window,keep,history_size,reuse_kv=False):
+def commit_prefix(state,start,window,keep,history_size,reuse_kv=False,device_keep=None):
     position,tokens=start;n=len(window)
     if not 1<=keep<=n or state.position!=position+n or state.trace is None:
         raise QualificationFailure("Invalid prefix commit geometry")
     trace=state.trace
+    replay=trace.get("gdn_replay")
+    if replay is not None:
+        if set(replay)!=set(state.delta):raise QualificationFailure("Missing recurrent replay inputs")
+        if not trace.get("gdn_committed",False):
+            if device_keep is None:
+                device_keep=torch.tensor(keep,device=next(iter(state.delta.values())).device,dtype=torch.long)
+            for i,(k,v,gate,beta) in replay.items():
+                torch.ops.strata_kitchen.gdn_commit_dev(state.delta[i],k,v,gate,beta,device_keep)
     if keep<n:
-        if set(trace["delta"])!=set(state.delta):
-            raise QualificationFailure("Missing recurrent prefix snapshots")
-        for i,values in trace["delta"].items():state.delta[i].copy_(values[keep-1])
+        if replay is None:
+            if set(trace["delta"])!=set(state.delta):
+                raise QualificationFailure("Missing recurrent prefix snapshots")
+            for i,values in trace["delta"].items():state.delta[i].copy_(values[keep-1])
         for kind in ("conv","ple_conv"):
             dst=getattr(state,kind)
             if set(trace[kind])!=set(dst):raise QualificationFailure("Missing convolution prefix snapshots")
@@ -168,7 +177,7 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
             requested=adaptive_depth(result["rounds"]) if depth=="adaptive" else adaptive_cost_depth(result["rounds"]) if depth=="cost" else depth
             n=min(requested,max_new-len(generated),model.max_context-target.position-1)
             # K=1 (or immediate EOS) does not use a speculative chain at all.
-            chain=fork_state(draft) if not optimized or (n>1 and proposed not in stops) else None
+            chain=fork_state(draft,borrow_tail=getattr(model,"replay_gdn",False)) if not optimized or (n>1 and proposed not in stops) else None
             chain_hidden=dh[-1:].contiguous() if chain is not None else None
             for j in range(n):
                 proposals.append(proposed)
@@ -181,7 +190,22 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
             if commit=="prefix":saved=begin_trace(target)
             else:saved=fork_state(target)
             vy,vh=model(window,target,check,all_logits=True)
-            argmax=logits_ids(vy);result["target_calls"]+=1;result["target_token_rows"]+=len(window)
+            device_keep=None
+            if commit=="prefix" and getattr(model,"replay_gdn",False):
+                # Strata spec_accept: count the matching leading draft IDs.
+                # Commit recurrent state on-device before the sole readback.
+                values,indices=vy.max(-1)
+                indices=torch.where(torch.isfinite(values),indices,-1)
+                expected=torch.tensor(proposals,device=vy.device,dtype=torch.long)
+                device_keep=(indices[:-1]==expected).long().cumprod(0).sum()+1
+                for i,(k,v,gate,beta) in target.trace.get("gdn_replay",{}).items():
+                    torch.ops.strata_kitchen.gdn_commit_dev(target.delta[i],k,v,gate,beta,device_keep)
+                target.trace["gdn_committed"]=True
+                packed=torch.cat((device_keep.reshape(1),indices)).tolist()
+                if any(j<0 for j in packed[1:]):raise QualificationFailure("Nonfinite logits")
+                argmax=packed[1:]
+            else:argmax=logits_ids(vy)
+            result["target_calls"]+=1;result["target_token_rows"]+=len(window)
             after_verify=perf_counter()
             keep=1
             for j,p in enumerate(proposals):
@@ -190,7 +214,7 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
                 result["draft_accepted"]+=1;keep+=1
                 if p in stops:break
             if commit=="prefix":
-                commit_prefix(target,saved,window,keep,model.ple_hash.ngram-1,reuse_kv=optimized)
+                commit_prefix(target,saved,window,keep,model.ple_hash.ngram-1,reuse_kv=optimized,device_keep=device_keep)
                 next_token=argmax[keep-1]
             elif keep<len(window):
                 target=saved

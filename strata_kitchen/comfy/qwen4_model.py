@@ -255,6 +255,7 @@ class Qwen4TextModel(torch.nn.Module):
         self.sparse_qsa=False
         self.indexed_cuda=False
         self.pool_kv=False
+        self.replay_gdn=False
         self.qsa_query_tile=4
         if self.max_context<8:raise ValueError("Insufficient short-context capacity")
         self.vocab=int(ckpt.tensors["token_embd.weight"].shape[1])
@@ -412,7 +413,13 @@ class Qwen4TextModel(torch.nn.Module):
             k=k*torch.rsqrt(k.square().sum(-1,keepdim=True)+self.eps)
         if i not in state.delta:state.delta[i]=x.new_zeros(self.ds,self.hv,self.ds)
         out=torch.empty_like(val)
-        if self.gdn_mode=="window" or state.trace is not None:
+        if state.trace is not None and self.replay_gdn:
+            q,k,val,gate,beta=(a.contiguous() for a in (q,k,val,gate,beta))
+            torch.ops.strata_kitchen.gdn_verify_out(state.delta[i],q,k,val,gate,beta,out)
+            # No recurrent state is advanced until the accepted count exists.
+            # Save compact, weight-independent inputs; never a native pointer.
+            state.trace.setdefault("gdn_replay",{})[i]=(k,val,gate,beta)
+        elif self.gdn_mode=="window" or state.trace is not None:
             trace=x.new_empty((t-1 if state.trace is not None else 0,*state.delta[i].shape))
             torch.ops.strata_kitchen.gdn_window_out(state.delta[i],q.contiguous(),k.contiguous(),val.contiguous(),
                 gate.contiguous(),beta.contiguous(),out,trace,False,False)

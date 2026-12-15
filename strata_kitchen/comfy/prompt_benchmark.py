@@ -16,13 +16,13 @@ DEFAULT_PROMPT="Explain why the sky is blue in three short sentences."
 SUITE=("What is 17 multiplied by 23? Give the answer and one line of working.",
        "Write a Python function that returns the largest number in a list.")
 
-def fork_state(state):
+def fork_state(state,borrow_tail=False):
     # GDN mutates delta in place; conv, PLE history and KV append replace
     # tensors, never mutate prior values in the currently qualified model.
     if not state.valid:raise RuntimeError("Cannot snapshot invalid request")
     return RequestState(position=state.position,tokens=list(state.tokens),
         conv=dict(state.conv),delta={i:v.clone() for i,v in state.delta.items()},
-        kv=dict(state.kv),ple_conv=dict(state.ple_conv),index=dict(state.index),kv_pools={i:p.fork() for i,p in state.kv_pools.items()},valid=True)
+        kv=dict(state.kv),ple_conv=dict(state.ple_conv),index=dict(state.index),kv_pools={i:(p.fork_tail() if borrow_tail else p.fork()) for i,p in state.kv_pools.items()},valid=True)
 
 def pick(y):
     # Reject nonfinite maxima before selecting the token.

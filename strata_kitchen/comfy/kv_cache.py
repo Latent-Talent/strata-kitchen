@@ -13,6 +13,7 @@ class KVCache:
     v: torch.Tensor
     length: int
     shared: bool=False
+    borrowed_tail: bool=False
 
     @classmethod
     def create(cls,k,v,capacity):
@@ -26,6 +27,14 @@ class KVCache:
     def fork(self):
         self.shared=True
         return KVCache(self.k,self.v,self.length,True)
+
+    def fork_tail(self):
+        """Exclusive temporary branch: parent stays idle, branch writes only past its live prefix.
+
+        Caller must discard branch before appending to parent. No rollback on branch.
+        """
+        if self.shared or self.borrowed_tail:return self.fork()
+        return KVCache(self.k,self.v,self.length,False,True)
 
     def append(self,k,v):
         end=self.length+len(k)
@@ -45,6 +54,7 @@ class KVCache:
         return self.k[:self.length],self.v[:self.length]
 
     def trim(self,n):
+        if self.borrowed_tail:raise ValueError("Cannot trim a borrowed tail")
         if not 0<=n<=self.length:raise ValueError("Invalid KV trim")
         self.length=n
         return self.views()

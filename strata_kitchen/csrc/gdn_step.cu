@@ -125,7 +125,7 @@ void gdn_step_cuda(at::Tensor state, const at::Tensor& q, const at::Tensor& k,
 template<bool Grouped,bool HeadMajor>
 __global__ void __launch_bounds__(128,2)
 window(float* state,const float* q,const float* k,const float* v,const float* gate,
-       const float* beta,float* out,float* trace,int n,int hk,int hv) {
+       const float* beta,float* out,float* trace,int n,int hk,int hv,bool write_state,const int64_t* keep_dev=nullptr) {
     const int head=blockIdx.x,lane=threadIdx.x,col=blockIdx.y*4+threadIdx.y;
     const int qh=Grouped?head/(hv/hk):head%hk;
     const int64_t stride=HeadMajor?S:int64_t(hv)*S;
@@ -134,12 +134,14 @@ window(float* state,const float* q,const float* k,const float* v,const float* ga
     float sr[4];
     #pragma unroll
     for(int r=0;r<4;++r)sr[r]=state[base+(32*r+lane)*stride];
-    for(int t=0;t<n;++t) {
+    const int64_t requested=keep_dev?*keep_dev:n;
+    const int limit=requested<1?1:(requested>n?n:int(requested));
+    for(int t=0;t<limit;++t) {
         float kr[4],qr[4],sk=0.f,readout=0.f;
         #pragma unroll
         for(int r=0;r<4;++r) {
             int i=32*r+lane;
-            kr[r]=k[(int64_t(t)*hk+qh)*S+i];qr[r]=q[(int64_t(t)*hk+qh)*S+i];
+            kr[r]=k[(int64_t(t)*hk+qh)*S+i];qr[r]=out?q[(int64_t(t)*hk+qh)*S+i]:0.f;
             sk=fmaf(sr[r],kr[r],sk);
         }
         const float decay=expf(gate[int64_t(t)*hv+head]);
@@ -147,14 +149,16 @@ window(float* state,const float* q,const float* k,const float* v,const float* ga
         #pragma unroll
         for(int r=0;r<4;++r) {
             sr[r]=fmaf(kr[r],delta,decay*sr[r]);
-            readout=fmaf(sr[r],qr[r],readout);
+            if(out)readout=fmaf(sr[r],qr[r],readout);
             if(trace&&t+1<n)trace[int64_t(t)*sn+base+(32*r+lane)*stride]=sr[r];
         }
-        const float result=warp_sum(readout);
-        if(lane==0)out[(int64_t(t)*hv+head)*S+col]=result*0.08838834764831845f;
+        if(out){const float result=warp_sum(readout);
+        if(lane==0)out[(int64_t(t)*hv+head)*S+col]=result*0.08838834764831845f;}
     }
+    if(write_state){
     #pragma unroll
     for(int r=0;r<4;++r)state[base+(32*r+lane)*stride]=sr[r];
+    }
 }
 void gdn_window_cuda(at::Tensor state,const at::Tensor& q,const at::Tensor& k,
  const at::Tensor& v,const at::Tensor& gate,const at::Tensor& beta,at::Tensor out,
@@ -178,12 +182,43 @@ void gdn_window_cuda(at::Tensor state,const at::Tensor& q,const at::Tensor& k,
     TORCH_CHECK(prop->major==8&&prop->minor==9,"SM89 required");
     auto stream=c10::cuda::getCurrentCUDAStream(state.get_device());
     dim3 grid(static_cast<unsigned>(hv),S/4),block(32,4);
-    #define W(G,H) window<G,H><<<grid,block,0,stream.stream()>>>(state.data_ptr<float>(),q.data_ptr<float>(),k.data_ptr<float>(),v.data_ptr<float>(),gate.data_ptr<float>(),beta.data_ptr<float>(),out.data_ptr<float>(),trace.numel()?trace.data_ptr<float>():nullptr,int(n),int(hk),int(hv))
+    #define W(G,H) window<G,H><<<grid,block,0,stream.stream()>>>(state.data_ptr<float>(),q.data_ptr<float>(),k.data_ptr<float>(),v.data_ptr<float>(),gate.data_ptr<float>(),beta.data_ptr<float>(),out.data_ptr<float>(),trace.numel()?trace.data_ptr<float>():nullptr,int(n),int(hk),int(hv),true)
     if(grouped){if(head_major){W(true,true);}else{W(true,false);}}else{if(head_major){W(false,true);}else{W(false,false);}}
     #undef W
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+
+// Read-only GDN verification and device-controlled replay commit.
+// Contract follows q4lite gdn_verify / gdn_commit_dev, using our existing
+// SM89 register-resident recurrence and the checkpoint's head pairing.
+void gdn_verify_cuda(const at::Tensor& state,const at::Tensor& q,const at::Tensor& k,
+ const at::Tensor& v,const at::Tensor& gate,const at::Tensor& beta,at::Tensor out) {
+    auto dev=state.device();
+    for(const auto* a:{&state,&q,&k,&v,&gate,&beta})check(*a,dev);check(out,dev);
+    TORCH_CHECK(state.dim()==3&&state.size(0)==S&&state.size(2)==S&&q.dim()==3&&q.size(2)==S&&q.sizes()==k.sizes(),"Invalid verify shape");
+    int n=q.size(0),hk=q.size(1),hv=state.size(1);
+    TORCH_CHECK(n>=1&&n<=16&&hk>=1&&hv>=hk&&hv%hk==0&&v.dim()==3&&v.size(0)==n&&v.size(1)==hv&&v.size(2)==S&&out.sizes()==v.sizes(),"Invalid verify geometry");
+    TORCH_CHECK(gate.dim()==2&&gate.size(0)==n&&gate.size(1)==hv&&beta.sizes()==gate.sizes(),"Invalid verify gate");
+    for(const auto* a:{&state,&q,&k,&v,&gate,&beta})TORCH_CHECK(!overlaps(out,*a),"Verify output alias");
+    c10::cuda::CUDAGuard guard(dev);auto stream=c10::cuda::getCurrentCUDAStream(state.get_device());
+    window<false,false><<<dim3(hv,S/4),dim3(32,4),0,stream.stream()>>>(state.data_ptr<float>(),q.data_ptr<float>(),k.data_ptr<float>(),v.data_ptr<float>(),gate.data_ptr<float>(),beta.data_ptr<float>(),out.data_ptr<float>(),nullptr,n,hk,hv,false);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+void gdn_commit_cuda(at::Tensor state,const at::Tensor& k,const at::Tensor& v,
+ const at::Tensor& gate,const at::Tensor& beta,const at::Tensor& keep) {
+    auto dev=state.device();
+    check(state,dev);for(const auto* a:{&k,&v,&gate,&beta})check(*a,dev);
+    TORCH_CHECK(keep.device()==dev&&keep.scalar_type()==at::kLong&&keep.is_contiguous()&&keep.numel()==1,"Invalid device keep");
+    TORCH_CHECK(state.dim()==3&&state.size(0)==S&&state.size(2)==S&&k.dim()==3&&k.size(2)==S,"Invalid commit shape");
+    int n=k.size(0),hk=k.size(1),hv=state.size(1);
+    TORCH_CHECK(n>=1&&n<=16&&hk>=1&&hv>=hk&&hv%hk==0&&v.dim()==3&&v.size(0)==n&&v.size(1)==hv&&v.size(2)==S,"Invalid commit geometry");
+    TORCH_CHECK(gate.dim()==2&&gate.size(0)==n&&gate.size(1)==hv&&beta.sizes()==gate.sizes(),"Invalid commit gate");
+    for(const auto* a:{&k,&v,&gate,&beta,&keep})TORCH_CHECK(!overlaps(state,*a),"Commit state alias");
+    c10::cuda::CUDAGuard guard(dev);auto stream=c10::cuda::getCurrentCUDAStream(state.get_device());
+    window<false,false><<<dim3(hv,S/4),dim3(32,4),0,stream.stream()>>>(state.data_ptr<float>(),nullptr,k.data_ptr<float>(),v.data_ptr<float>(),gate.data_ptr<float>(),beta.data_ptr<float>(),nullptr,nullptr,n,hk,hv,true,keep.data_ptr<int64_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 
 /* Convolution, SiLU and Q/K L2 normalization in one CTA per 128
  * channels. History is passed explicitly; write new history in Python
@@ -256,6 +291,8 @@ void gdn_finish_cuda(const at::Tensor& x,const at::Tensor& z,const at::Tensor& w
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(strata_kitchen, m) {
+    m.def("gdn_verify_out(Tensor state, Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(a!) out) -> ()");
+    m.def("gdn_commit_dev(Tensor(a!) state, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor keep) -> ()");
     m.def("gdn_window_out(Tensor(a!) state, Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(b!) out, Tensor(c!) trace, bool grouped, bool head_major) -> ()");
     m.def("gdn_prepare_out(Tensor x, Tensor w, Tensor hist, Tensor(a!) q, Tensor(b!) k, Tensor(c!) v, float eps) -> ()");
     m.def("gdn_finish_out(Tensor x, Tensor z, Tensor w, Tensor(a!) out, float eps) -> ()");
@@ -265,5 +302,7 @@ TORCH_LIBRARY_IMPL(strata_kitchen, CUDA, m) {
     m.impl("gdn_step_out", &gdn_step_cuda);
     m.impl("gdn_prepare_out", &gdn_prepare_cuda);
     m.impl("gdn_finish_out", &gdn_finish_cuda);
+    m.impl("gdn_verify_out",&gdn_verify_cuda);
+    m.impl("gdn_commit_dev",&gdn_commit_cuda);
     m.impl("gdn_window_out", &gdn_window_cuda);
 }

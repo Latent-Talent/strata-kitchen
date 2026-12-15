@@ -7,15 +7,16 @@ import torch
 
 def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,include_fast,temperature,
                     check,save,report,snapshot,profile="native_integration",guard=lambda:None):
-    if not extension_available("qsa_indexed_out"):
+    if not all(extension_available(op) for op in ("qsa_indexed_out","gdn_verify_out","gdn_commit_dev")):
         raise RuntimeError("Rebuild extension for indexed QSA and restart")
     policy(model,"runtime_hc_reuse")
     model.pool_kv=True
+    model.replay_gdn=True
     model.indexed_cuda=True
     model.qsa_query_tile=32
     model.attention_mode="gqa"
     report["prompt_benchmarks"]=[]
-    report["autonomous"]={"profile":profile,"cases":[],"selected_target":"runtime_hc_reuse+fp16_kv+indexed_qsa"}
+    report["autonomous"]={"profile":profile,"cases":[],"selected_target":"runtime_hc_reuse+fp16_kv+indexed_qsa+gdn_device_commit"}
     summary=report["autonomous"]
     rendered,ids=encode_chat(tokenizer,prompt)
     tasks=[(prompt,rendered,ids,min(max_new,128),stops)]
