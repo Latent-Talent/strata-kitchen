@@ -57,7 +57,7 @@ __global__ void combine_kernel(const float* h,const float* y,const float* inj,fl
 void geom(const at::Tensor& x) {
     TORCH_CHECK(x.dim()==3&&x.size(0)>=1&&x.size(0)<=512&&x.size(1)==C&&x.size(2)==H,"Invalid HC geometry");
 }
-void norm(const at::Tensor& x,const at::Tensor& w,at::Tensor out,double eps) {
+void hc_norm_cuda(const at::Tensor& x,const at::Tensor& w,at::Tensor out,double eps) {
     auto dev=x.device();check(x,dev);check(w,dev);check(out,dev);geom(x);
     TORCH_CHECK(w.dim()==2&&w.size(0)==C&&w.size(1)==H&&out.sizes()==x.sizes()&&eps>0&&std::isfinite(eps),"Invalid HC norm geometry");
     disjoint(out,x);disjoint(out,w);
@@ -66,7 +66,7 @@ void norm(const at::Tensor& x,const at::Tensor& w,at::Tensor out,double eps) {
     norm_kernel<<<x.size(0)*C,256,0,stream.stream()>>>(x.data_ptr<float>(),w.data_ptr<float>(),out.data_ptr<float>(),float(eps));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-void mix(const at::Tensor& x,const at::Tensor& gate,at::Tensor out) {
+void hc_mix_cuda(const at::Tensor& x,const at::Tensor& gate,at::Tensor out) {
     auto dev=x.device();check(x,dev);check(gate,dev);check(out,dev);geom(x);
     TORCH_CHECK(gate.sizes()==x.sizes()&&out.dim()==2&&out.size(0)==x.size(0)&&out.size(1)==H,"Invalid HC mix geometry");
     disjoint(out,x);disjoint(out,gate);
@@ -74,7 +74,7 @@ void mix(const at::Tensor& x,const at::Tensor& gate,at::Tensor out) {
     mix_kernel<<<(out.numel()+255)/256,256,0,stream.stream()>>>(x.data_ptr<float>(),gate.data_ptr<float>(),out.data_ptr<float>(),int(x.size(0)));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-void combine(const at::Tensor& h,const at::Tensor& y,const at::Tensor& inj,at::Tensor out) {
+void hc_combine_cuda(const at::Tensor& h,const at::Tensor& y,const at::Tensor& inj,at::Tensor out) {
     auto dev=h.device();check(h,dev);check(y,dev);check(out,dev);geom(h);
     // Injection is a column slice of the down+inject projection.
     TORCH_CHECK(inj.device()==dev&&inj.scalar_type()==at::kFloat&&!inj.requires_grad()&&
@@ -95,7 +95,7 @@ TORCH_LIBRARY_FRAGMENT(strata_kitchen,m) {
     m.def("hc_combine_out(Tensor h, Tensor y, Tensor inj, Tensor(a!) out) -> ()");
 }
 TORCH_LIBRARY_IMPL(strata_kitchen,CUDA,m) {
-    m.impl("hc_norm_out",&norm);
-    m.impl("hc_mix_out",&mix);
-    m.impl("hc_combine_out",&combine);
+    m.impl("hc_norm_out",&hc_norm_cuda);
+    m.impl("hc_mix_out",&hc_mix_cuda);
+    m.impl("hc_combine_out",&hc_combine_cuda);
 }
