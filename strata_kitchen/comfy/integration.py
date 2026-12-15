@@ -1,0 +1,53 @@
+"""One production-shaped regression, not a policy search."""
+from .optimization_benchmark import policy,greedy
+from .autonomous_benchmark import generate_window,same_output,QualificationFailure,sync
+from ..tokenizer import encode_chat
+from ..ops import extension_available
+import torch
+
+def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,include_fast,temperature,
+                    check,save,report,snapshot,profile="native_integration",guard=lambda:None):
+    if not extension_available("qsa_indexed_out"):
+        raise RuntimeError("Rebuild extension for indexed QSA and restart")
+    policy(model,"runtime_hc_reuse")
+    model.pool_kv=True
+    model.indexed_cuda=True
+    model.qsa_query_tile=32
+    model.attention_mode="gqa"
+    report["prompt_benchmarks"]=[]
+    report["autonomous"]={"profile":profile,"cases":[],"selected_target":"runtime_hc_reuse+fp16_kv+indexed_qsa"}
+    summary=report["autonomous"]
+    rendered,ids=encode_chat(tokenizer,prompt)
+    tasks=[(prompt,rendered,ids,min(max_new,128),stops)]
+    if run_suite:
+        source="Design a reliable distributed file indexing service. Discuss queues, retries, incremental indexing, consistency, resource limits, tests, and failure recovery. "
+        raw=tokenizer.encode(source,add_special_tokens=False)
+        # Deliberately cross the QSA threshold, then sustain actual output.
+        length=min(4096,model.max_context-max_new-128)
+        body=tokenizer.decode((raw*((length+len(raw)-1)//len(raw)))[:length],skip_special_tokens=True)
+        text=body+"\nWrite a detailed technical design with examples."
+        r,t=encode_chat(tokenizer,text)
+        tasks.append((text,r,t,max_new,set()))
+    for text,r,t,budget,eos in tasks:
+        if len(t)+budget>model.max_context:raise ValueError("Context limit exceeded")
+        item={"prompt":text,"rendered_prompt":r,"prompt_ids":t,"prompt_tokens":len(t),"requested_output":budget,"runs":[]}
+        report["prompt_benchmarks"].append(item)
+        for kind in ("greedy","mtp_4_same"):
+            check()
+            torch.cuda.reset_peak_memory_stats(model.compute_device)
+            case={"name":kind,"status":"running"};summary["cases"].append(case);save()
+            try:
+                if kind=="greedy":data=greedy(model,t,eos,budget,check);ref=data
+                else:
+                    data=generate_window(model,t,eos,budget,check,4,"prefix",prefill_chunk=512)
+                    data["same_as_greedy"]=same_output(ref,data)
+                    if not data["same_as_greedy"]:raise QualificationFailure("MTP output differs from matched greedy")
+                data.update(kind=kind,mode=summary["selected_target"],repeat=0,response=tokenizer.decode(data["generated_ids"],skip_special_tokens=True))
+                item["runs"].append(data)
+                sync(model);guard();case.update(status="passed",peak_torch_allocated_bytes=int(torch.cuda.max_memory_allocated(model.compute_device)),residency=snapshot())
+            except BaseException as exc:
+                case.update(status="failed",error=str(exc));save();raise
+            save()
+    summary["complete"]=True
+    summary["counts"]={"passed":len(summary["cases"]),"failed":0,"skipped":0}
+    save()

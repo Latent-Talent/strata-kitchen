@@ -205,6 +205,7 @@ class RequestState:
     valid:bool=True
     trace:object=None
     index:dict=field(default_factory=dict,repr=False)
+    kv_pools:dict=field(default_factory=dict,repr=False)
     # Only scratch, never state or leased weights. Kept per request and width.
     scratch:dict=field(default_factory=dict,repr=False)
 
@@ -252,6 +253,8 @@ class Qwen4TextModel(torch.nn.Module):
         # Context capacity is distinct from routed workspace width.
         self.max_context=min(self.qsa_budget,2048)
         self.sparse_qsa=False
+        self.indexed_cuda=False
+        self.pool_kv=False
         self.qsa_query_tile=4
         if self.max_context<8:raise ValueError("Insufficient short-context capacity")
         self.vocab=int(ckpt.tensors["token_embd.weight"].shape[1])
@@ -433,7 +436,13 @@ class Qwen4TextModel(torch.nn.Module):
         val=v.linear("attn_v.weight",x).reshape_as(k)
         q=text_rope(rms(q,v.plain("attn_q_norm.weight"),self.eps),positions,self.nrot,self.rope_base,self.rope_factor,rope)
         k=text_rope(rms(k,v.plain("attn_k_norm.weight"),self.eps),positions,self.nrot,self.rope_base,self.rope_factor,rope)
-        if i in state.kv:
+        if self.pool_kv:
+            from .kv_cache import KVCache
+            if i not in state.kv_pools:
+                state.kv_pools[i]=KVCache.create(k,val,self.max_context)
+                k,val=state.kv_pools[i].views()
+            else:k,val=state.kv_pools[i].append(k,val)
+        elif i in state.kv:
             oldk,oldv=state.kv[i];k=torch.cat((oldk,k),0);val=torch.cat((oldv,val),0)
         state.kv[i]=(k,val)
         if len(k)>self.max_context:raise RuntimeError("Context exceeds all-visible QSA envelope")
@@ -452,10 +461,13 @@ class Qwen4TextModel(torch.nn.Module):
             if len(k)//4>self.qsa_budget//4:
                 qi=v.linear("indexer.q_proj.weight",x).reshape(t,-1,raw.shape[-1])
                 qi=text_rope(rms(qi,v.plain("indexer.q_norm.weight"),self.eps),positions,self.nrot,self.rope_base,self.rope_factor,rope)
-                y=sparse_attention(q,k,val,qi,state.index[i][1],self.qsa_budget,self.attn_scale or dim**-0.5,self.qsa_query_tile)
+                y=sparse_attention(q,k,val,qi,state.index[i][1],self.qsa_budget,self.attn_scale or dim**-0.5,self.qsa_query_tile,self.indexed_cuda)
                 return v.linear("attn_output.weight",(y*gate.sigmoid()).flatten(1))
         if len(k)//4>self.qsa_budget//4:
             raise RuntimeError("Sparse QSA must be enabled above attention budget")
+        # SDPA requires matching dtypes. Keep FP16 cache resident, convert
+        # only the query for the dense path; sparse CUDA keeps FP32 queries.
+        q=q.to(k.dtype)
         mask=None if self.runtime_optimized and t==1 else causal_mask(positions,len(k))
         if self.attention_mode=="gqa":
             y=F.scaled_dot_product_attention(q.transpose(0,1)[None],k.transpose(0,1)[None],
@@ -465,7 +477,7 @@ class Qwen4TextModel(torch.nn.Module):
             y=F.scaled_dot_product_attention(q.transpose(0,1)[None],k.repeat_interleave(ratio,1).transpose(0,1)[None],
                         val.repeat_interleave(ratio,1).transpose(0,1)[None],attn_mask=mask,dropout_p=0.0,
                         scale=self.attn_scale or dim**-0.5)[0].transpose(0,1)
-        return v.linear("attn_output.weight",(y*gate.sigmoid()).flatten(1))
+        return v.linear("attn_output.weight",(y.float()*gate.sigmoid()).flatten(1))
     def ffn(self,v,x):
         logits=v.linear("ffn_gate_inp.weight",x)
         if self.fast_routing:

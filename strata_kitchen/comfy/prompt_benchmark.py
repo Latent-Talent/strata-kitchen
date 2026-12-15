@@ -22,7 +22,7 @@ def fork_state(state):
     if not state.valid:raise RuntimeError("Cannot snapshot invalid request")
     return RequestState(position=state.position,tokens=list(state.tokens),
         conv=dict(state.conv),delta={i:v.clone() for i,v in state.delta.items()},
-        kv=dict(state.kv),ple_conv=dict(state.ple_conv),index=dict(state.index),valid=True)
+        kv=dict(state.kv),ple_conv=dict(state.ple_conv),index=dict(state.index),kv_pools={i:p.fork() for i,p in state.kv_pools.items()},valid=True)
 
 def pick(y):
     # Reject nonfinite maxima before selecting the token.

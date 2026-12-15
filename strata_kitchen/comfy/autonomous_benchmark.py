@@ -70,7 +70,9 @@ def commit_prefix(state,start,window,keep,history_size,reuse_kv=False):
         for i,(k,v) in state.kv.items():
             # KV is replace-only: subsequent append uses torch.cat, never
             # writes into old storage. A bounded prefix view is safe here.
-            state.kv[i]=(k[:-rejected],v[:-rejected]) if reuse_kv else (k[:-rejected].contiguous().clone(),v[:-rejected].contiguous().clone())
+            if i in state.kv_pools:
+                state.kv[i]=state.kv_pools[i].trim(len(k)-rejected)
+            else:state.kv[i]=(k[:-rejected],v[:-rejected]) if reuse_kv else (k[:-rejected].contiguous().clone(),v[:-rejected].contiguous().clone())
     state.position=position+keep
     state.tokens=(tokens+list(window[:keep]))[-history_size:]
     state.trace=None

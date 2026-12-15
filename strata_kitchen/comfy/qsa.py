@@ -64,7 +64,7 @@ def select_tokens(qi,pooled,counts,budget):
     valid=torch.cat((valid,tail<count[:,None]),1)
     return ids.clamp(max=max(counts)-1),valid
 
-def sparse_attention(q,k,v,qi,pooled,budget,scale,query_tile=4):
+def sparse_attention(q,k,v,qi,pooled,budget,scale,query_tile=4,indexed_cuda=False):
     """Gather only selected KV tokens, without repeating them per query head.
 
     Bound temporary KV memory by query_tile, not prompt or context length.
@@ -77,9 +77,17 @@ def sparse_attention(q,k,v,qi,pooled,budget,scale,query_tile=4):
     for lo in range(0,len(q),query_tile):
         hi=min(len(q),lo+query_tile)
         ids,valid=select_tokens(qi[lo:hi],pooled,list(range(start+lo+1,start+hi+1)),budget)
+        if indexed_cuda:
+            qq=q[lo:hi].contiguous()
+            out=torch.empty_like(qq)
+            splits=(ids.shape[1]+31)//32
+            tmp=q.new_empty((len(qq),q.shape[1],splits,q.shape[2]+2))
+            torch.ops.strata_kitchen.qsa_indexed_out(qq,k,v,ids.contiguous(),valid.contiguous(),tmp,out,scale)
+            outputs.append(out)
+            continue
         # [B, KV heads, selected, D], [B, query heads, 1, D]
-        kk=k[ids].transpose(1,2).contiguous()
-        vv=v[ids].transpose(1,2).contiguous()
+        kk=k[ids].transpose(1,2).contiguous().float()
+        vv=v[ids].transpose(1,2).contiguous().float()
         qq=q[lo:hi].unsqueeze(2)
         # Explicit grouped matmul avoids implicit KV repetition by SDPA math.
         b,nh,_,d=qq.shape
