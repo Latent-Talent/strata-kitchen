@@ -17,12 +17,16 @@ POLICIES={"control":("fp32_window",1,False),"tile2":("fp32_window",2,False),
           "tile8_fused":("fp32_window",8,True),"fast_control":("fast_window",1,False),
           "fast_tile4_fused":("fast_window",4,True),
           "runtime":("fp32_window",1,False),"runtime_tile4_fused":("fp32_window",4,True),
-          "fast_runtime":("fast_window",1,False),"fast_runtime_tile4_fused":("fast_window",4,True)}
+          "fast_runtime":("fast_window",1,False),"fast_runtime_tile4_fused":("fast_window",4,True),
+          "runtime_hc":("fp32_window",4,True),"runtime_hc_gqa":("fp32_window",4,True),
+          "fast_runtime_hc":("fast_window",4,True)}
 
 def policy(model,name):
     mode,tile,fused=POLICIES[name]
     configure(model,mode);model.dense_tile=tile;model.fused_gdn=fused
     model.runtime_optimized="runtime" in name
+    model.fused_hc="_hc" in name
+    if name.endswith("_gqa"):model.attention_mode="gqa"
 
 def timing(fn,device,n=20):
     fn();torch.cuda.synchronize(device)
@@ -77,6 +81,31 @@ def fused_gate(model,check):
         fused_finish();torch.testing.assert_close(out,eager_finish(),atol=2e-6,rtol=2e-5)
         rows.append({"tokens":n,"prepare_eager":timing(eager,dev),"prepare_fused":timing(fused,dev),
             "finish_eager":timing(eager_finish,dev),"finish_fused":timing(fused_finish,dev)})
+    return rows
+
+def hc_gate(model,check):
+    from .qwen4_model import rms
+    rows=[]
+    for n in (1,4,16,64,256):
+        check()
+        dev=model.compute_device
+        h=torch.randn(n,4,2048,device=dev)
+        w=torch.randn(4,2048,device=dev)
+        gate=torch.randn_like(h)
+        y=torch.randn(n,2048,device=dev)
+        inj=torch.randn(n,260,device=dev)[:,-4:]
+        norm=torch.empty_like(h);mixed=torch.empty_like(y);out=torch.empty_like(h)
+        def eager():
+            a=rms(h,w,model.eps)
+            return a,(a*gate.sigmoid()).mean(1),h+y[:,None,:]*(2*inj.sigmoid())[:,:,None]
+        def fused():
+            torch.ops.strata_kitchen.hc_norm_out(h,w,norm,model.eps)
+            torch.ops.strata_kitchen.hc_mix_out(norm,gate,mixed)
+            torch.ops.strata_kitchen.hc_combine_out(h,y,inj,out)
+        fused()
+        for a,b in zip((norm,mixed,out),eager()):
+            torch.testing.assert_close(a,b,rtol=2e-5,atol=2e-5)
+        rows.append({"tokens":n,"eager":timing(eager,dev),"fused":timing(fused,dev)})
     return rows
 
 def greedy(model,ids,stops,max_new,check):
@@ -135,24 +164,32 @@ def run_optimization(model,tokenizer,stops,prompt,max_new,run_suite,repeats,incl
     primary=prompts[0][2]
     # The parity profile focuses on new full-runtime changes; the older
     # optimization profile still independently measures dense/GDN kernels.
-    if profile=="parity":
+    if profile=="stride":
+        from ..ops import extension_available
+        if not all(extension_available(op) for op in ("hc_norm_out","hc_mix_out","hc_combine_out")):
+            raise RuntimeError("Rebuild Strata CUDA extension for stride profile and restart")
+        hc_ok=case("fused_hc_parity",lambda:hc_gate(model,check)) is not None
+        candidates=["runtime_tile4_fused"]
+        if hc_ok:candidates+=["runtime_hc","runtime_hc_gqa"]
+        if include_fast and hc_ok:candidates+=["fast_runtime_hc"]
+    elif profile=="parity":
         candidates=["control","runtime","tile4_fused","runtime_tile4_fused"]
         if include_fast:candidates+=["fast_control","fast_runtime","fast_tile4_fused","fast_runtime_tile4_fused"]
     else:
         dense_ok=case("dense_tiles_actual_weights",lambda:dense_gate(model,check)) is not None
         gdn_ok=case("fused_gdn_prepare_finish",lambda:fused_gate(model,check)) is not None
         candidates=[name for name,(_,tile,fused) in POLICIES.items()
-            if (tile==1 or dense_ok) and (not fused or gdn_ok) and (include_fast or not name.startswith("fast"))]
+            if "_hc" not in name and (tile==1 or dense_ok) and (not fused or gdn_ok) and (include_fast or not name.startswith("fast"))]
     summary["screened_policies"]=candidates
     body=tokenizer.encode("The sky appears blue because air molecules scatter short wavelengths of sunlight. ",add_special_tokens=False)
     invalid=set()
-    for n in ((64,256,1024) if profile=="parity" else (64,256,512,1024,2048)):
+    for n in ((64,256,1024) if profile in ("parity","stride") else (64,256,512,1024,2048)):
         if n>model.max_context or not body:continue
         ids=(body*((n+len(body)-1)//len(body)))[:n]
-        policy(model,"control")
+        policy(model,"runtime_tile4_fused" if profile=="stride" else "control")
         ref,_=prefill_case(model,ids,min(256,model.max_batch),check)
         for name in candidates:
-            if n>512 and profile!="parity" and name not in ("control","tile4_fused","tile8_fused","fast_tile4_fused"):continue
+            if n>512 and profile not in ("parity","stride") and name not in ("control","tile4_fused","tile8_fused","fast_tile4_fused"):continue
             policy(model,name)
             for chunk in ((128,256,512) if n>=512 else (min(n,model.max_batch),)):
                 if chunk>model.max_batch or chunk>n:continue
@@ -163,7 +200,7 @@ def run_optimization(model,tokenizer,stops,prompt,max_new,run_suite,repeats,incl
                     if not name.startswith("fast") and any(e["normalized_max_error"]>0.005 or not e["argmax_equal"] for e in errs):raise QualificationFailure("Prefill logit parity failed")
                     return {"policy":name,"tokens":n,"chunk":chunk,"samples":samples,"parity":errs}
                 if case(f"prefill/{name}/{n}/chunk{chunk}",run) is None:invalid.add(name)
-    policy(model,"control")
+    policy(model,"runtime_tile4_fused" if profile=="stride" else "control")
     controls=[case(f"control/prompt{i}",lambda:greedy(model,ids,stops,max_new,check)) for i,(_,_,ids) in enumerate(prompts)]
     ranked=[]
     for name in candidates:

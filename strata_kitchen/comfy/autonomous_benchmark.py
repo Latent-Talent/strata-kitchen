@@ -33,7 +33,7 @@ class QualificationFailure(Exception):pass
 
 def configure(model,name):
     model.mode,model.gdn_mode,model.attention_mode=POLICIES[name]
-    model.dense_tile=1;model.fused_gdn=False;model.runtime_optimized=False
+    model.dense_tile=1;model.fused_gdn=False;model.runtime_optimized=False;model.fused_hc=False
 
 def sync(model):
     if model.compute_device.type=="cuda":torch.cuda.synchronize(model.compute_device)

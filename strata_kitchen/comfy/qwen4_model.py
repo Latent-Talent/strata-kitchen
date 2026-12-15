@@ -204,6 +204,7 @@ class Qwen4TextModel(torch.nn.Module):
         self.fused_gdn=False
         self.attention_mode="repeat"
         self.runtime_optimized=False
+        self.fused_hc=False
         self.profile_callback=None
         if ckpt.architecture!="qwen4exp" or ckpt.nextn_predict_layers!=1:raise ValueError("Expected qwen4exp with one MTP block")
         reader=ckpt.readers[0];prefix=ckpt.architecture+"."
@@ -302,7 +303,12 @@ class Qwen4TextModel(torch.nn.Module):
         parts=[self.table.lookup(ids[i:i+4096]) for i in range(0,len(ids),4096)]
         return torch.cat(parts).reshape(len(tokens),self.h).to(self.compute_device)
     def mix(self,v,h,prefix,output=False):
-        norm=rms(h,v.plain(prefix+"_norm.weight").view(self.hc,self.h),self.eps)
+        w=v.plain(prefix+"_norm.weight").view(self.hc,self.h)
+        if self.fused_hc:
+            norm=torch.empty_like(h)
+            torch.ops.strata_kitchen.hc_norm_out(h.contiguous(),w.contiguous(),norm,self.eps)
+        else:
+            norm=rms(h,w,self.eps)
         flat=norm.flatten(1)
         if output:
             lo=v.linear(prefix+"_down.weight",flat)/self.hc;inject=None
@@ -310,8 +316,16 @@ class Qwen4TextModel(torch.nn.Module):
             both=v.linear(prefix+"_down_inject.weight",flat)/self.hc
             lo,inject=both[:,:-self.hc],both[:,-self.hc:]
         gate=v.linear(prefix+"_up.weight",F.silu(lo)).reshape_as(norm)
+        if self.fused_hc:
+            mixed=h.new_empty(len(h),self.h)
+            torch.ops.strata_kitchen.hc_mix_out(norm,gate.contiguous(),mixed)
+            return mixed,inject
         return (norm*gate.sigmoid()).mean(1),inject
     def combine(self,h,y,inj):
+        if self.fused_hc:
+            out=torch.empty_like(h)
+            torch.ops.strata_kitchen.hc_combine_out(h.contiguous(),y.contiguous(),inj,out)
+            return out
         return h+y[:,None,:]*(2*inj.sigmoid())[:,:,None]
     def _trace_conv(self,state,kind,i,x,w,dilation):
         if state.trace is None:return
