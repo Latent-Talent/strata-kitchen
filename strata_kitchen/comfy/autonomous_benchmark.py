@@ -64,6 +64,9 @@ def commit_prefix(state,start,window,keep,history_size,reuse_kv=False):
             if set(trace[kind])!=set(dst):raise QualificationFailure("Missing convolution prefix snapshots")
             for i,(p,hist) in trace[kind].items():dst[i]=p[keep:keep+hist].clone()
         rejected=n-keep
+        from .qsa import trim_index
+        for i,cache in state.index.items():
+            state.index[i]=trim_index(cache,len(cache[0])-rejected)
         for i,(k,v) in state.kv.items():
             # KV is replace-only: subsequent append uses torch.cat, never
             # writes into old storage. A bounded prefix view is safe here.
@@ -118,14 +121,14 @@ def prefill_sequence(model,ids,state,check,chunk=256,retain_hidden=True):
 
 def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_mode=None,prefill_chunk=512):
     if depth not in (1,2,4,8,"adaptive","cost") or commit not in ("prefix","replay"):raise ValueError("Invalid speculative strategy")
-    if len(ids)<2 or len(ids)+max_new>model.max_context:raise ValueError("Prompt exceeds bounded context")
+    if len(ids)<2 or max_new<1 or len(ids)+max_new>model.max_context:raise ValueError("Prompt exceeds bounded context")
     if commit=="prefix" and model.gdn_mode!="window":raise ValueError("Prefix commit requires window GDN")
     target=RequestState();draft=RequestState(position=1)
     sync(model);begin=perf_counter()
     y,h=prefill_sequence(model,ids,target,check,prefill_chunk);sync(model)
     prefill=perf_counter()-begin;first=pick(y)
     ttft=perf_counter()-begin
-    result={"rounds":[],"draft_tried":0,"draft_accepted":0,"target_calls":0,"target_token_rows":0,"draft_seed_seconds":0.0}
+    result={"rounds":[],"draft_tried":0,"draft_accepted":0,"target_calls":0,"target_token_rows":0,"draft_seed_seconds":0.0,"decode_segments":[]}
     target_mode=model.mode
     optimized=getattr(model,"runtime_optimized",False)
     def draft_call(*args,seed=False):
@@ -145,6 +148,7 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
         sync(model)
         result["draft_seed_seconds"]=perf_counter()-start
         token=first;prev=h[-1:].contiguous();pending_tokens=[];pending_hidden=[]
+        segment_start=perf_counter();segment_tokens=0;segment_tried=0;segment_accepted=0
         while len(generated)<max_new:
             check()
             if token in stops:stop=token;break
@@ -206,6 +210,10 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
                 "kept":keep,"requested_depth":requested,"draft_ms":(after_draft-start)*1000,"verify_ms":(after_verify-after_draft)*1000,
                 "commit_ms":(perf_counter()-after_verify)*1000,"wall_ms":(perf_counter()-start)*1000})
             del saved,vy,vh
+            if len(generated)-segment_tokens>=128:
+                sync(model);now=perf_counter()
+                result["decode_segments"].append({"generated":len(generated),"tokens":len(generated)-segment_tokens,"seconds":now-segment_start,"tokens_per_second":(len(generated)-segment_tokens)/max(now-segment_start,1e-9),"draft_tried":result["draft_tried"]-segment_tried,"draft_accepted":result["draft_accepted"]-segment_accepted})
+                segment_start=now;segment_tokens=len(generated);segment_tried=result["draft_tried"];segment_accepted=result["draft_accepted"]
             if stop is not None:break
     sync(model);elapsed=perf_counter()-begin;dec=max(0.,elapsed-ttft)
     result.update(generated_ids=generated,stop_id=stop,prefill_seconds=prefill,ttft_seconds=ttft,

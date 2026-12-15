@@ -204,6 +204,7 @@ class RequestState:
     ple_conv:dict=field(default_factory=dict)
     valid:bool=True
     trace:object=None
+    index:dict=field(default_factory=dict,repr=False)
     # Only scratch, never state or leased weights. Kept per request and width.
     scratch:dict=field(default_factory=dict,repr=False)
 
@@ -250,6 +251,8 @@ class Qwen4TextModel(torch.nn.Module):
         self.max_batch=min(512,4096//self.k)
         # Context capacity is distinct from routed workspace width.
         self.max_context=min(self.qsa_budget,2048)
+        self.sparse_qsa=False
+        self.qsa_query_tile=4
         if self.max_context<8:raise ValueError("Insufficient short-context capacity")
         self.vocab=int(ckpt.tensors["token_embd.weight"].shape[1])
         self.table=PhysicalRows(ckpt.tensors["per_layer_token_embd.weight"])
@@ -312,6 +315,17 @@ class Qwen4TextModel(torch.nn.Module):
         own(self.table,"PLE")
         cool_sources(ckpt)
         self._tables_owned=True
+
+    def enable_sparse_qsa(self,capacity=8192):
+        """Explicit experimental context capacity, with bounded scratch."""
+        if not 2048<=capacity<=32768 or capacity%4:
+            raise ValueError("QSA capacity must be a multiple of four, 2048..32768")
+        for slab in self.blocks:
+            if "attn_q.weight" in slab.entries:
+                for name in ("indexer.q_proj.weight","indexer.k_proj.weight","indexer.q_norm.weight","indexer.k_norm.weight"):
+                    if name not in slab.entries:raise ValueError("Missing QSA tensor "+name)
+        self.sparse_qsa=True
+        self.max_context=capacity
 
     def get_dtype(self):return torch.uint8
     def embed(self,tokens):
@@ -425,7 +439,24 @@ class Qwen4TextModel(torch.nn.Module):
         if len(k)>self.max_context:raise RuntimeError("Context exceeds all-visible QSA envelope")
         if q.shape[1]%k.shape[1]:raise ValueError("Invalid GQA head ratio")
         ratio=q.shape[1]//k.shape[1]
-        mask=causal_mask(positions,len(k))
+        # Track index keys even while below budget, so crossing the sparse
+        # threshold later never loses earlier groups.
+        if self.sparse_qsa:
+            from .qsa import append_index,sparse_attention
+            raw=v.linear("indexer.k_proj.weight",x)
+            iw=v.plain("indexer.k_norm.weight")
+            def pool_norm(mean,pos):
+                return text_rope(rms(mean,iw,self.eps)[:,None,:],pos,self.nrot,self.rope_base,self.rope_factor)[:,0,:]
+            origin=state.position+len(x)-len(k)
+            state.index[i]=append_index(state.index.get(i),raw,pool_norm,origin)
+            if len(k)//4>self.qsa_budget//4:
+                qi=v.linear("indexer.q_proj.weight",x).reshape(t,-1,raw.shape[-1])
+                qi=text_rope(rms(qi,v.plain("indexer.q_norm.weight"),self.eps),positions,self.nrot,self.rope_base,self.rope_factor,rope)
+                y=sparse_attention(q,k,val,qi,state.index[i][1],self.qsa_budget,self.attn_scale or dim**-0.5,self.qsa_query_tile)
+                return v.linear("attn_output.weight",(y*gate.sigmoid()).flatten(1))
+        if len(k)//4>self.qsa_budget//4:
+            raise RuntimeError("Sparse QSA must be enabled above attention budget")
+        mask=None if self.runtime_optimized and t==1 else causal_mask(positions,len(k))
         if self.attention_mode=="gqa":
             y=F.scaled_dot_product_attention(q.transpose(0,1)[None],k.transpose(0,1)[None],
                 val.transpose(0,1)[None],attn_mask=mask,dropout_p=0.0,scale=self.attn_scale or dim**-0.5,

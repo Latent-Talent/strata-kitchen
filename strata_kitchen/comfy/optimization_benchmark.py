@@ -133,7 +133,7 @@ def greedy(model,ids,stops,max_new,check):
 
 def run_optimization(model,tokenizer,stops,prompt,max_new,run_suite,repeats,include_fast,temperature,
                      check,save,report,snapshot,profile="optimization",guard=lambda:None):
-    if not 1<=max_new<=256 or not 0<=temperature<=2:raise ValueError("Invalid generation settings")
+    if not 1<=max_new<=1024 or not 0<=temperature<=2:raise ValueError("Invalid generation settings")
     reps=min(2,repeats);cases=[];report["prompt_benchmarks"]=[]
     report["autonomous"]={"profile":profile,"effective_repeats":reps,"cases":cases,
         "scope":"new kernels and longer bounded context; same native model owner",
@@ -167,7 +167,9 @@ def run_optimization(model,tokenizer,stops,prompt,max_new,run_suite,repeats,incl
     primary=prompts[0][2]
     # The parity profile focuses on new full-runtime changes; the older
     # optimization profile still independently measures dense/GDN kernels.
-    if profile=="streamline":
+    if profile=="long_context":
+        candidates=["runtime_hc","runtime_hc_reuse","runtime_hc_reuse_route"]
+    elif profile=="streamline":
         candidates=["runtime_hc","runtime_hc_reuse","runtime_hc_reuse_route"]
     elif profile=="stride":
         from ..ops import extension_available
@@ -188,13 +190,13 @@ def run_optimization(model,tokenizer,stops,prompt,max_new,run_suite,repeats,incl
     summary["screened_policies"]=candidates
     body=tokenizer.encode("The sky appears blue because air molecules scatter short wavelengths of sunlight. ",add_special_tokens=False)
     invalid=set()
-    for n in ((64,256,1024) if profile in ("parity","stride","streamline") else (64,256,512,1024,2048)):
+    for n in ((128,1024,4096) if profile=="long_context" else (64,256,1024) if profile in ("parity","stride","streamline") else (64,256,512,1024,2048)):
         if n>model.max_context or not body:continue
         ids=(body*((n+len(body)-1)//len(body)))[:n]
-        policy(model,"runtime_hc" if profile=="streamline" else "runtime_tile4_fused" if profile=="stride" else "control")
+        policy(model,"runtime_hc" if profile in ("streamline","long_context") else "runtime_tile4_fused" if profile=="stride" else "control")
         ref,_=prefill_case(model,ids,min(256,model.max_batch),check)
         for name in candidates:
-            if n>512 and profile not in ("parity","stride","streamline") and name not in ("control","tile4_fused","tile8_fused","fast_tile4_fused"):continue
+            if n>512 and profile not in ("parity","stride","streamline","long_context") and name not in ("control","tile4_fused","tile8_fused","fast_tile4_fused"):continue
             policy(model,name)
             for chunk in ((128,256,512) if n>=512 else (min(n,model.max_batch),)):
                 if chunk>model.max_batch or chunk>n:continue
@@ -205,7 +207,7 @@ def run_optimization(model,tokenizer,stops,prompt,max_new,run_suite,repeats,incl
                     if not name.startswith("fast") and any(e["normalized_max_error"]>0.005 or not e["argmax_equal"] for e in errs):raise QualificationFailure("Prefill logit parity failed")
                     return {"policy":name,"tokens":n,"chunk":chunk,"samples":samples,"parity":errs}
                 if case(f"prefill/{name}/{n}/chunk{chunk}",run) is None:invalid.add(name)
-    policy(model,"runtime_hc" if profile=="streamline" else "runtime_tile4_fused" if profile=="stride" else "control")
+    policy(model,"runtime_hc" if profile in ("streamline","long_context") else "runtime_tile4_fused" if profile=="stride" else "control")
     controls=[case(f"control/prompt{i}",lambda:greedy(model,ids,stops,max_new,check)) for i,(_,_,ids) in enumerate(prompts)]
     ranked=[]
     for name in candidates:
@@ -243,8 +245,8 @@ def run_optimization(model,tokenizer,stops,prompt,max_new,run_suite,repeats,incl
         chosen="control";summary["selected_target"]=chosen;policy(model,chosen)
         summary["runtime_optimized"]=False
         prefix_ok=case("control_forced_prefix_fallback",prefix_candidate) is not None
-    strategies=[(2,None),(4,None),(8,None),("cost",None)] if profile=="streamline" else [(1,None),(2,None),(4,None),(8,None),("adaptive",None)]
-    if include_fast:strategies.extend([(4,"fast"),("cost","fast")] if profile=="streamline" else [(2,"fast"),(4,"fast"),("adaptive","fast")])
+    strategies=[(4,None),(8,None),("cost",None)] if profile=="long_context" else [(2,None),(4,None),(8,None),("cost",None)] if profile=="streamline" else [(1,None),(2,None),(4,None),(8,None),("adaptive",None)]
+    if include_fast:strategies.extend([(4,"fast"),("cost","fast")] if profile in ("streamline","long_context") else [(2,"fast"),(4,"fast"),("adaptive","fast")])
     for idx,(text,rendered,ids) in enumerate(prompts):
         policy(model,chosen);item={"prompt":text,"rendered_prompt":rendered,"prompt_ids":ids,"prompt_tokens":len(ids),"runs":[]}
         report["prompt_benchmarks"].append(item);save()
@@ -267,7 +269,37 @@ def run_optimization(model,tokenizer,stops,prompt,max_new,run_suite,repeats,incl
             if temperature>0 and len(ids)<=model.max_batch:
                 data=case(f"prompt{idx}/sampled/r{rep}",lambda:generate(model,ids,stops,max_new,check,temperature=temperature))
                 if data is not None:add(data,"sampled")
-    if model.max_context>=1024+max_new:
+    if profile=="long_context":
+        # Real long prompts and full-length forced continuation are separate.
+        # Forced continuation ignores EOS only for throughput, not chat quality.
+        policy(model,chosen)
+        paragraphs=[
+            "Design a distributed file indexing service with idempotent jobs, crash recovery, bounded queues and incremental updates.",
+            "Explain the tradeoffs of caching, storage layout, concurrency, retries, and failure detection in detail.",
+            "Use clear examples, pseudocode, and explicit assumptions. Consider deployment, security, tests, and monitoring."
+        ]
+        corpus=" ".join(paragraphs)
+        for length in (2048,4096,6144):
+            for budget in (256,512,1024):
+                if length+budget>model.max_context:continue
+                if budget>max_new:continue
+                raw=tokenizer.encode(corpus,add_special_tokens=False)
+                text=tokenizer.decode((raw*((length+len(raw)-1)//len(raw)))[:length-64],skip_special_tokens=True)+"\nWrite a comprehensive technical design with detailed examples."
+                rendered,ids=encode_chat(tokenizer,text)
+                if len(ids)+budget>model.max_context:continue
+                item={"prompt":text,"rendered_prompt":rendered,"prompt_ids":ids,"prompt_tokens":len(ids),"requested_output":budget,"runs":[]}
+                report["prompt_benchmarks"].append(item);save()
+                ref=case(f"sustained/{length}/{budget}/greedy",lambda:greedy(model,ids,set(),budget,check))
+                if ref is None:continue
+                ref.update(mode=chosen,kind="sustained_greedy",repeat=0,response=tokenizer.decode(ref["generated_ids"],skip_special_tokens=True))
+                item["runs"].append(ref);save()
+                for depth in (4,8):
+                    data=case(f"sustained/{length}/{budget}/mtp{depth}",lambda:generate_window(model,ids,set(),budget,check,depth,"prefix",prefill_chunk=128),prefix_ok)
+                    if data is None:continue
+                    data.update(mode=chosen,kind=f"sustained_mtp{depth}",repeat=0,response=tokenizer.decode(data["generated_ids"],skip_special_tokens=True),same_as_greedy=same_output(ref,data))
+                    item["runs"].append(data);save()
+                    if not data["same_as_greedy"]:raise QualificationFailure("Long context speculative output mismatch")
+    elif model.max_context>=1024+max_new:
         policy(model,chosen)
         text=("The sky appears blue because air molecules scatter short wavelengths of sunlight. "*80)+"\nSummarize the preceding passage in one sentence."
         rendered,ids=encode_chat(tokenizer,text)
