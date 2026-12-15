@@ -19,13 +19,16 @@ POLICIES={"control":("fp32_window",1,False),"tile2":("fp32_window",2,False),
           "runtime":("fp32_window",1,False),"runtime_tile4_fused":("fp32_window",4,True),
           "fast_runtime":("fast_window",1,False),"fast_runtime_tile4_fused":("fast_window",4,True),
           "runtime_hc":("fp32_window",4,True),"runtime_hc_gqa":("fp32_window",4,True),
-          "fast_runtime_hc":("fast_window",4,True)}
+          "fast_runtime_hc":("fast_window",4,True),
+          "runtime_hc_reuse":("fp32_window",4,True),"runtime_hc_reuse_route":("fp32_window",4,True)}
 
 def policy(model,name):
     mode,tile,fused=POLICIES[name]
     configure(model,mode);model.dense_tile=tile;model.fused_gdn=fused
     model.runtime_optimized="runtime" in name
     model.fused_hc="_hc" in name
+    model.reuse_workspace="_reuse" in name
+    model.fast_routing=name.endswith("_route")
     if name.endswith("_gqa"):model.attention_mode="gqa"
 
 def timing(fn,device,n=20):
@@ -164,7 +167,9 @@ def run_optimization(model,tokenizer,stops,prompt,max_new,run_suite,repeats,incl
     primary=prompts[0][2]
     # The parity profile focuses on new full-runtime changes; the older
     # optimization profile still independently measures dense/GDN kernels.
-    if profile=="stride":
+    if profile=="streamline":
+        candidates=["runtime_hc","runtime_hc_reuse","runtime_hc_reuse_route"]
+    elif profile=="stride":
         from ..ops import extension_available
         if not all(extension_available(op) for op in ("hc_norm_out","hc_mix_out","hc_combine_out")):
             raise RuntimeError("Rebuild Strata CUDA extension for stride profile and restart")
@@ -183,13 +188,13 @@ def run_optimization(model,tokenizer,stops,prompt,max_new,run_suite,repeats,incl
     summary["screened_policies"]=candidates
     body=tokenizer.encode("The sky appears blue because air molecules scatter short wavelengths of sunlight. ",add_special_tokens=False)
     invalid=set()
-    for n in ((64,256,1024) if profile in ("parity","stride") else (64,256,512,1024,2048)):
+    for n in ((64,256,1024) if profile in ("parity","stride","streamline") else (64,256,512,1024,2048)):
         if n>model.max_context or not body:continue
         ids=(body*((n+len(body)-1)//len(body)))[:n]
-        policy(model,"runtime_tile4_fused" if profile=="stride" else "control")
+        policy(model,"runtime_hc" if profile=="streamline" else "runtime_tile4_fused" if profile=="stride" else "control")
         ref,_=prefill_case(model,ids,min(256,model.max_batch),check)
         for name in candidates:
-            if n>512 and profile not in ("parity","stride") and name not in ("control","tile4_fused","tile8_fused","fast_tile4_fused"):continue
+            if n>512 and profile not in ("parity","stride","streamline") and name not in ("control","tile4_fused","tile8_fused","fast_tile4_fused"):continue
             policy(model,name)
             for chunk in ((128,256,512) if n>=512 else (min(n,model.max_batch),)):
                 if chunk>model.max_batch or chunk>n:continue
@@ -200,7 +205,7 @@ def run_optimization(model,tokenizer,stops,prompt,max_new,run_suite,repeats,incl
                     if not name.startswith("fast") and any(e["normalized_max_error"]>0.005 or not e["argmax_equal"] for e in errs):raise QualificationFailure("Prefill logit parity failed")
                     return {"policy":name,"tokens":n,"chunk":chunk,"samples":samples,"parity":errs}
                 if case(f"prefill/{name}/{n}/chunk{chunk}",run) is None:invalid.add(name)
-    policy(model,"runtime_tile4_fused" if profile=="stride" else "control")
+    policy(model,"runtime_hc" if profile=="streamline" else "runtime_tile4_fused" if profile=="stride" else "control")
     controls=[case(f"control/prompt{i}",lambda:greedy(model,ids,stops,max_new,check)) for i,(_,_,ids) in enumerate(prompts)]
     ranked=[]
     for name in candidates:
@@ -238,8 +243,8 @@ def run_optimization(model,tokenizer,stops,prompt,max_new,run_suite,repeats,incl
         chosen="control";summary["selected_target"]=chosen;policy(model,chosen)
         summary["runtime_optimized"]=False
         prefix_ok=case("control_forced_prefix_fallback",prefix_candidate) is not None
-    strategies=[(1,None),(2,None),(4,None),(8,None),("adaptive",None)]
-    if include_fast:strategies.extend([(2,"fast"),(4,"fast"),("adaptive","fast")])
+    strategies=[(2,None),(4,None),(8,None),("cost",None)] if profile=="streamline" else [(1,None),(2,None),(4,None),(8,None),("adaptive",None)]
+    if include_fast:strategies.extend([(4,"fast"),("cost","fast")] if profile=="streamline" else [(2,"fast"),(4,"fast"),("adaptive","fast")])
     for idx,(text,rendered,ids) in enumerate(prompts):
         policy(model,chosen);item={"prompt":text,"rendered_prompt":rendered,"prompt_ids":ids,"prompt_tokens":len(ids),"runs":[]}
         report["prompt_benchmarks"].append(item);save()

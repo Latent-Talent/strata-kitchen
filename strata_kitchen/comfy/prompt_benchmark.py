@@ -27,8 +27,9 @@ def fork_state(state):
 def pick(y):
     # Reject nonfinite maxima before selecting the token.
     v,i=y[-1].max(-1)
-    if not bool(torch.isfinite(v)):raise RuntimeError("Nonfinite maximum logit")
-    return int(i)
+    token=int(torch.where(torch.isfinite(v),i,-1))
+    if token<0:raise RuntimeError("Nonfinite maximum logit")
+    return token
 
 def generate(model,ids,stops,max_new,check,speculative=False,temperature=0.0,seed=42):
     if len(ids)<2 or max_new<1 or len(ids)+max_new>model.max_context:

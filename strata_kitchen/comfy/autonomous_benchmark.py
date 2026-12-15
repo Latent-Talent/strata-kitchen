@@ -33,7 +33,7 @@ class QualificationFailure(Exception):pass
 
 def configure(model,name):
     model.mode,model.gdn_mode,model.attention_mode=POLICIES[name]
-    model.dense_tile=1;model.fused_gdn=False;model.runtime_optimized=False;model.fused_hc=False
+    model.dense_tile=1;model.fused_gdn=False;model.runtime_optimized=False;model.fused_hc=False;model.reuse_workspace=False;model.fast_routing=False
 
 def sync(model):
     if model.compute_device.type=="cuda":torch.cuda.synchronize(model.compute_device)
@@ -41,8 +41,9 @@ def sync(model):
 def logits_ids(y):
     values,ids=y.max(-1)
     # Transfer once per window, not once per accepted token.
-    if not torch.isfinite(values).all().item():raise QualificationFailure("Nonfinite logits")
-    return ids.tolist()
+    result=torch.where(torch.isfinite(values),ids,-1).tolist()
+    if any(i<0 for i in result):raise QualificationFailure("Nonfinite logits")
+    return result
 
 def begin_trace(state):
     if not state.valid or state.trace is not None:raise QualificationFailure("Invalid trace state")
@@ -81,6 +82,32 @@ def adaptive_depth(previous):
     if tried and kept/tried>=0.75:return 4
     return 2
 
+def adaptive_cost_depth(previous):
+    """Use accepted-prefix history, including rejected work, to choose width.
+
+    Unlike the old rule, a single rejection does not lock the next two
+    rounds to K1. Estimate relative draft/verify costs from measured rounds.
+    """
+    if not previous:return 4
+    last=previous[-8:]
+    # Per-position survival counts with a weak prior. Count only observed
+    # verification positions, not unexamined suffixes after rejection.
+    survival=[]
+    for j in range(8):
+        observed=[r for r in last if len(r['proposals'])>j and r['kept']>=j+1]
+        accepted=sum(r['kept']>j+1 for r in observed)
+        survival.append((accepted+1.5)/(len(observed)+2.0))
+    draft_cost=statistics.median([r['draft_ms']/max(1,len(r['proposals'])) for r in last])
+    verify_cost=statistics.median([r['verify_ms'] for r in last])
+    best=1;best_rate=-1
+    for k in (1,2,4,8):
+        chance=1.;expected=1.
+        for p in survival[:k]:
+            chance*=p;expected+=chance
+        rate=expected/max(1e-6,verify_cost+draft_cost*k)
+        if rate>best_rate:best,best_rate=k,rate
+    return best
+
 def prefill_sequence(model,ids,state,check,chunk=256,retain_hidden=True):
     chunks=[];y=None;h=None
     cap=min(chunk,model.max_batch)
@@ -90,7 +117,7 @@ def prefill_sequence(model,ids,state,check,chunk=256,retain_hidden=True):
     return y,torch.cat(chunks,0) if retain_hidden else h
 
 def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_mode=None,prefill_chunk=512):
-    if depth not in (1,2,4,8,"adaptive") or commit not in ("prefix","replay"):raise ValueError("Invalid speculative strategy")
+    if depth not in (1,2,4,8,"adaptive","cost") or commit not in ("prefix","replay"):raise ValueError("Invalid speculative strategy")
     if len(ids)<2 or len(ids)+max_new>model.max_context:raise ValueError("Prompt exceeds bounded context")
     if commit=="prefix" and model.gdn_mode!="window":raise ValueError("Prefix commit requires window GDN")
     target=RequestState();draft=RequestState(position=1)
@@ -125,14 +152,14 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
             if len(generated)>=max_new:break
             start=perf_counter()
             dt=pending_tokens+[token]
-            dh=torch.cat(pending_hidden+[prev],0)
+            dh=torch.cat(pending_hidden+[prev],0) if pending_hidden else prev
             if draft.position!=target.position-len(pending_tokens):raise QualificationFailure("Draft cache misalignment")
             dy,dh=draft_call(dt,dh,draft,check)
             # Only the guaranteed row + refreshed accepted rows are kept
             # in drafter. Chain extra predictions on a throwaway state.
             proposed=pick(dy)
             proposals=[]
-            requested=adaptive_depth(result["rounds"]) if depth=="adaptive" else depth
+            requested=adaptive_depth(result["rounds"]) if depth=="adaptive" else adaptive_cost_depth(result["rounds"]) if depth=="cost" else depth
             n=min(requested,max_new-len(generated),model.max_context-target.position-1)
             # K=1 (or immediate EOS) does not use a speculative chain at all.
             chain=fork_state(draft) if not optimized or (n>1 and proposed not in stops) else None
@@ -172,7 +199,9 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
                 generated.append(p)
                 pending_tokens.append(p);pending_hidden.append(vh[j-1:j].contiguous())
             prev=vh[keep-1:keep].contiguous();token=next_token
-            sync(model)
+            # Commit copies are ordered on the same stream. The next token
+            # selection waits for them naturally; avoid a device-wide fence.
+            if not getattr(model,"reuse_workspace",False):sync(model)
             result["rounds"].append({"proposals":proposals,"target_predictions":argmax[:len(proposals)],
                 "kept":keep,"requested_depth":requested,"draft_ms":(after_draft-start)*1000,"verify_ms":(after_verify-after_draft)*1000,
                 "commit_ms":(perf_counter()-after_verify)*1000,"wall_ms":(perf_counter()-start)*1000})

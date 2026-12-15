@@ -128,10 +128,11 @@ class LayerSlab(torch.nn.Module):
 
 class SlabView:
     """Request-local view of the current native lease; never store on model."""
-    def __init__(self,slab,raw,mode,dense_tile=1,reuse_q81=False):
+    def __init__(self,slab,raw,mode,dense_tile=1,reuse_q81=False,scratch=None):
         self.slab,self.raw,self.mode=slab,raw.reshape(-1),mode
         self.dense_tile=dense_tile
         self.reuse_q81=reuse_q81
+        self.scratch=scratch
         self._q81_source=None
         self._q81_codes=None
 
@@ -173,11 +174,22 @@ class SlabView:
         t,k=ids.shape
         a=x.float().contiguous();ids=ids.long().contiguous();scores=scores.float().contiguous()
         if t*k>4096:raise ValueError("Routed batch exceeds supported capacity")
+        def allocate():
+            return workspace(spec,t,k,a.device) if self.mode=="fp32" else q81_workspace(spec,t,k,a.device)
+        # One bounded scratch width per state, independent of layer or bank.
+        # Output is consumed into a new FFN tensor before the next lease.
+        key=(spec.experts,spec.hidden,spec.intermediate,t,k,a.device,self.mode=="fp32")
+        if self.scratch is None:
+            buffers=allocate()
+        else:
+            if key not in self.scratch.scratch:
+                self.scratch.scratch.clear()
+            buffers=self.scratch.workspace(key,allocate)
         if self.mode=="fp32":
-            plan,mid,parts,out=workspace(spec,t,k,a.device)
+            plan,mid,parts,out=buffers
             grouped_out(raw,spec,a,ids,scores,plan,mid,parts,out,tile=1 if t==1 else 4)
         else:
-            plan,mid,parts,out,xq,hq=q81_workspace(spec,t,k,a.device)
+            plan,mid,parts,out,xq,hq=buffers
             sub={"group32":0,"fused8":8,"fused16":16}.get(self.mode,(8 if spec.gate_up_format=="Q4_0" else 16) if t==1 else 0)
             q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq,group32=True,fused_subwarp=sub)
         return out
@@ -192,6 +204,12 @@ class RequestState:
     ple_conv:dict=field(default_factory=dict)
     valid:bool=True
     trace:object=None
+    # Only scratch, never state or leased weights. Kept per request and width.
+    scratch:dict=field(default_factory=dict,repr=False)
+
+    def workspace(self,key,create):
+        if key not in self.scratch:self.scratch[key]=create()
+        return self.scratch[key]
 
 class Qwen4TextModel(torch.nn.Module):
     def __init__(self,ckpt,device,check,host_available,mode="fp32",scratch_dir=None,on_assembly=None):
@@ -205,6 +223,8 @@ class Qwen4TextModel(torch.nn.Module):
         self.attention_mode="repeat"
         self.runtime_optimized=False
         self.fused_hc=False
+        self.reuse_workspace=False
+        self.fast_routing=False
         self.profile_callback=None
         if ckpt.architecture!="qwen4exp" or ckpt.nextn_predict_layers!=1:raise ValueError("Expected qwen4exp with one MTP block")
         reader=ckpt.readers[0];prefix=ckpt.architecture+"."
@@ -416,9 +436,13 @@ class Qwen4TextModel(torch.nn.Module):
                         scale=self.attn_scale or dim**-0.5)[0].transpose(0,1)
         return v.linear("attn_output.weight",(y*gate.sigmoid()).flatten(1))
     def ffn(self,v,x):
-        prob=v.linear("ffn_gate_inp.weight",x).softmax(-1)
-        score,ids=prob.topk(self.k,dim=-1)
-        score=score/score.sum(-1,keepdim=True)*self.route_scale
+        logits=v.linear("ffn_gate_inp.weight",x)
+        if self.fast_routing:
+            score,ids=logits.topk(self.k,dim=-1)
+            score=score.softmax(-1)*self.route_scale
+        else:
+            score,ids=logits.softmax(-1).topk(self.k,dim=-1)
+            score=score/score.sum(-1,keepdim=True)*self.route_scale
         routed=v.expert(x,ids,score)
         shared=v.linear("ffn_down_shexp.weight",F.silu(v.linear("ffn_gate_shexp.weight",x))*v.linear("ffn_up_shexp.weight",x))
         return routed+shared*v.linear("ffn_gate_inp_shexp.weight",x).sigmoid()[:,None]
@@ -447,7 +471,7 @@ class Qwen4TextModel(torch.nn.Module):
         with ops.CastBiasWeightContext(slab.bank,input=None,dtype=torch.uint8,device=h.device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
             if bias is not None or raw.device!=h.device:raise RuntimeError("Invalid layer slab lease")
             self._mark("lease_acquired")
-            v=SlabView(slab,raw,self.mode,self.dense_tile,self.runtime_optimized)
+            v=SlabView(slab,raw,self.mode,self.dense_tile,self.runtime_optimized,state if self.reuse_workspace else None)
             h=self._block_view(v,h,state,i,positions,ple,rope)
             del v,raw
         self._mark("lease_released")
@@ -501,7 +525,7 @@ class Qwen4TextModel(torch.nn.Module):
         rope=rope_factors(pos,self.nrot,self.rope_base,self.rope_factor) if self.runtime_optimized else None
         with ops.CastBiasWeightContext(slab.bank,input=None,dtype=torch.uint8,device=e.device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
             if bias is not None or raw.device!=e.device:raise RuntimeError("Invalid MTP input lease")
-            v=SlabView(slab,raw,self.mode,self.dense_tile,self.runtime_optimized)
+            v=SlabView(slab,raw,self.mode,self.dense_tile,self.runtime_optimized,state if self.reuse_workspace else None)
             hn=rms(previous_hidden.flatten(1),v.plain("nextn.hnorm.weight"),self.eps).reshape_as(previous_hidden)
             en=rms(e,v.plain("nextn.enorm.weight"),self.eps)[:,None,:].expand_as(hn)
             h=v.linear("nextn.eh_proj.weight",torch.cat((en,hn),dim=-1))
