@@ -65,13 +65,22 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
                     from .graph_greedy import generate_graph_greedy
                     data=generate_graph_greedy(model,t,eos,budget,check)
                     data["same_as_greedy"]=same_output(ref,data)
-                    if not data["same_as_greedy"]:raise QualificationFailure("Graph greedy differs from eager reference")
+
                 else:
                     data=generate_window(model,t,eos,budget,check,4,"prefix",prefill_chunk=512)
                     data["same_as_greedy"]=same_output(ref,data)
-                    if not data["same_as_greedy"]:raise QualificationFailure("MTP output differs from matched greedy")
+
                 data.update(kind=kind,mode=summary["selected_target"],repeat=0,response=tokenizer.decode(data["generated_ids"],skip_special_tokens=True))
                 item["runs"].append(data)
+                if kind!="greedy" and not data["same_as_greedy"]:
+                    a=ref["generated_ids"];b=data["generated_ids"]
+                    at=next((j for j,(x,y) in enumerate(zip(a,b)) if x!=y),min(len(a),len(b)))
+                    case["first_mismatch"]={"output_index":at,
+                        "expected":a[at] if at<len(a) else None,
+                        "actual":b[at] if at<len(b) else None,
+                        "reference_length":len(a),"candidate_length":len(b),
+                        "reference_stop":ref.get("stop_id"),"candidate_stop":data.get("stop_id")}
+                    raise QualificationFailure(f"{kind} differs from eager reference at output index {at}")
                 sync(model);guard();case.update(status="passed",peak_torch_allocated_bytes=int(torch.cuda.max_memory_allocated(model.compute_device)),residency=snapshot())
             except BaseException as exc:
                 case.update(status="failed",error=str(exc));save();raise

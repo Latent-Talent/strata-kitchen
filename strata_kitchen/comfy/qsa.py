@@ -108,3 +108,21 @@ def sparse_attention(q,k,v,qi,pooled,budget,scale,query_tile=4,indexed_cuda=Fals
         y=scores.softmax(-1)@vv
         outputs.append(y.reshape(b,nh,d))
     return torch.cat(outputs,0) if len(outputs)>1 else outputs[0]
+
+
+def all_visible_indexed(q,k,v,slots,width,scale):
+    """Device-causal dense selection with identical split-K arithmetic.
+
+    Slots are cache-relative, zero based. The width may include masked
+    capacity in a graph, but valid cells and their 32-cell chunk ordering
+    are the same as the eager live-length view.
+    """
+    if width<1 or width>8192:
+        raise ValueError("Invalid all-visible attention width")
+    n,nh,dim=q.shape
+    ids=torch.arange(width,device=q.device,dtype=torch.long)[None,:].expand(n,-1).contiguous()
+    valid=(ids<=slots[:,None]).contiguous()
+    out=torch.empty_like(q.contiguous())
+    tmp=q.new_empty(n,nh,(width+31)//32,dim+2)
+    torch.ops.strata_kitchen.qsa_indexed_out(q.contiguous(),k,v,ids,valid,tmp,out,scale)
+    return out

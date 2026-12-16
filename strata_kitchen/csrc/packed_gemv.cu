@@ -533,12 +533,15 @@ __device__ __forceinline__ void full_group_dot(const uint8_t* wr,const uint8_t* 
             // multiply the two FP16 scales and the integer dot.
             int high=wr[2]|(int(wr[3])<<8);
             int ls=((wr[4+g/2]>>(4*(g&1)))&15)|(((high>>(2*g))&3)<<4);
-            s[t]+=(half_at(wr)*d)*float(acc[t]*(ls-32));
+            s[t]=__fadd_rn(s[t],__fmul_rn(__fmul_rn(half_at(wr),d),float(acc[t]*(ls-32))));
             if constexpr(GU){
                 int uh=ur[2]|(int(ur[3])<<8);
                 int us=((ur[4+g/2]>>(4*(g&1)))&15)|(((uh>>(2*g))&3)<<4);
-                u[t]+=(half_at(ur)*d)*float(accu[t]*(us-32));
+                u[t]=__fadd_rn(u[t],__fmul_rn(__fmul_rn(half_at(ur),d),float(accu[t]*(us-32))));
             }
+        } else if constexpr(F==3 && STRATA_IQ4) {
+            s[t]=__fadd_rn(s[t],__fmul_rn(__fmul_rn(d,w.d),float(acc[t])));
+            if constexpr(GU)u[t]=__fadd_rn(u[t],__fmul_rn(__fmul_rn(d,up.d),float(accu[t])));
         } else {
             s[t]+=(d*w.d)*acc[t];
             if constexpr(GU)u[t]+=(d*up.d)*accu[t];
@@ -627,8 +630,8 @@ template<int F> __device__ __forceinline__ float native_group_scaled(const uint8
     if constexpr(F==1){
         int high=w[2]|(int(w[3])<<8);
         int ls=((w[4+g/2]>>(4*(g&1)))&15)|(((high>>(2*g))&3)<<4);
-        return (half_at(w)*dx)*float(dot*(ls-32));
-    }else return (half_at(w+18*g)*dx)*float(dot);
+        return __fmul_rn(__fmul_rn(half_at(w),dx),float(dot*(ls-32)));
+    }else return __fmul_rn(__fmul_rn(half_at(w+18*g),dx),float(dot));
 }
 template<int F,int B,bool GU>
 __global__ void grouped_i8_mma(const uint8_t* raw,const uint8_t* x,const int32_t* plan,float* dst,
@@ -649,12 +652,14 @@ __global__ void grouped_i8_mma(const uint8_t* raw,const uint8_t* x,const int32_t
         const int n=min(8,starts[group+1]-first);
         const int ent=g<n?entries[first+g]:0;
         const uint8_t* ax=x+int64_t(GU?ent/k:ent)*ab;
-        float sum[4]={},up[4]={};
-        for(int64_t b=0;b<nc/256;++b){
-            const uint8_t* w0=wr0+b*B;const uint8_t* w1=wr1+b*B;
-            const uint8_t* u0=GU?ur0+b*B:nullptr;const uint8_t* u1=GU?ur1+b*B:nullptr;
-            #pragma unroll
-            for(int sub=0;sub<8;++sub){
+        float sub_sum[8][4]={},sub_up[8][4]={};
+        #pragma unroll 1
+        for(int sub=0;sub<8;++sub){
+            float partial[4][4]={},partial_up[4][4]={};
+            for(int64_t b=0;b<nc/256;++b){
+                int bb=int(b)&3;
+                const uint8_t* w0=wr0+b*B;const uint8_t* w1=wr1+b*B;
+                const uint8_t* u0=GU?ur0+b*B:nullptr;const uint8_t* u1=GU?ur1+b*B:nullptr;
                 const uint8_t* a=ax+(b*8+sub)*36;
                 uint32_t bx0=g<n?bytes4(a+4+tig*4):0u;
                 uint32_t bx1=g<n?bytes4(a+4+16+tig*4):0u;
@@ -664,17 +669,35 @@ __global__ void grouped_i8_mma(const uint8_t* raw,const uint8_t* x,const int32_t
                 int z[4]={};
                 expert_mma(z,group_code4<F>(w0,sub,tig*4,nullptr),group_code4<F>(w1,sub,tig*4,nullptr),
                     group_code4<F>(w0,sub,16+tig*4,nullptr),group_code4<F>(w1,sub,16+tig*4,nullptr),bx0,bx1);
-                sum[0]+=native_group_scaled<F>(w0,sub,d0,z[0]);sum[1]+=native_group_scaled<F>(w0,sub,d1,z[1]);
-                sum[2]+=native_group_scaled<F>(w1,sub,d0,z[2]);sum[3]+=native_group_scaled<F>(w1,sub,d1,z[3]);
+                partial[bb][0]=__fadd_rn(partial[bb][0],native_group_scaled<F>(w0,sub,d0,z[0]));partial[bb][1]=__fadd_rn(partial[bb][1],native_group_scaled<F>(w0,sub,d1,z[1]));
+                partial[bb][2]=__fadd_rn(partial[bb][2],native_group_scaled<F>(w1,sub,d0,z[2]));partial[bb][3]=__fadd_rn(partial[bb][3],native_group_scaled<F>(w1,sub,d1,z[3]));
                 if constexpr(GU){
                     int zz[4]={};
                     expert_mma(zz,group_code4<F>(u0,sub,tig*4,nullptr),group_code4<F>(u1,sub,tig*4,nullptr),
                         group_code4<F>(u0,sub,16+tig*4,nullptr),group_code4<F>(u1,sub,16+tig*4,nullptr),bx0,bx1);
-                    up[0]+=native_group_scaled<F>(u0,sub,d0,zz[0]);up[1]+=native_group_scaled<F>(u0,sub,d1,zz[1]);
-                    up[2]+=native_group_scaled<F>(u1,sub,d0,zz[2]);up[3]+=native_group_scaled<F>(u1,sub,d1,zz[3]);
+                    partial_up[bb][0]=__fadd_rn(partial_up[bb][0],native_group_scaled<F>(u0,sub,d0,zz[0]));partial_up[bb][1]=__fadd_rn(partial_up[bb][1],native_group_scaled<F>(u0,sub,d1,zz[1]));
+                    partial_up[bb][2]=__fadd_rn(partial_up[bb][2],native_group_scaled<F>(u1,sub,d0,zz[2]));partial_up[bb][3]=__fadd_rn(partial_up[bb][3],native_group_scaled<F>(u1,sub,d1,zz[3]));
+                }
+
+            }
+            #pragma unroll
+            for(int j=0;j<4;++j){
+                sub_sum[sub][j]=__fadd_rn(__fadd_rn(partial[0][j],partial[2][j]),__fadd_rn(partial[1][j],partial[3][j]));
+                if constexpr(GU)sub_up[sub][j]=__fadd_rn(__fadd_rn(partial_up[0][j],partial_up[2][j]),__fadd_rn(partial_up[1][j],partial_up[3][j]));
+            }
+        }
+        #pragma unroll
+        for(int d=4;d;d>>=1){
+            #pragma unroll
+            for(int sub=0;sub<d;++sub){
+                #pragma unroll
+                for(int j=0;j<4;++j){
+                    sub_sum[sub][j]=__fadd_rn(sub_sum[sub][j],sub_sum[sub+d][j]);
+                    if constexpr(GU)sub_up[sub][j]=__fadd_rn(sub_up[sub][j],sub_up[sub+d][j]);
                 }
             }
         }
+        const float* sum=sub_sum[0];const float* up=sub_up[0];
         #pragma unroll
         for(int j=0;j<4;++j){
             int col=2*tig+(j&1);

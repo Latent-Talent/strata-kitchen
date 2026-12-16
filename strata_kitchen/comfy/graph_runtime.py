@@ -119,6 +119,10 @@ class TargetGraphs:
         norm=text_rope(rms(mean,v.plain("indexer.k_norm.weight"),m.eps)[:,None,:],gi*4+self.origin,m.nrot,m.rope_base,m.rope_factor)[:,0,:]
         # Duplicate terminal indices carry identical values.
         pooled.index_copy_(0,gi,norm)
+        if self.dense_cap and m.mode in ("strata_q81","strata_i8"):
+            from .qsa import all_visible_indexed
+            y=all_visible_indexed(q,pool.k,pool.v,slots,self.dense_cap,m.attn_scale or dim**-0.5)
+            return v.linear("attn_output.weight",(y*gate.sigmoid()).flatten(1))
         if self.dense_cap:
             # A fixed causal bucket preserves dense SDPA below the QSA
             # threshold; positions and mask values change on device.

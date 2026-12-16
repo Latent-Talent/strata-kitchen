@@ -492,6 +492,14 @@ class Qwen4TextModel(torch.nn.Module):
                 return v.linear("attn_output.weight",(y*gate.sigmoid()).flatten(1))
         if len(k)//4>self.qsa_budget//4:
             raise RuntimeError("Sparse QSA must be enabled above attention budget")
+        # Quantization amplifies tiny differences between SDPA backends and
+        # between masked graph buckets and unmasked eager decode. Use the
+        # same native FP32-query split-K implementation in both paths.
+        if self.mode in ("strata_q81","strata_i8") and self.indexed_cuda:
+            from .qsa import all_visible_indexed
+            slots=positions-(state.position+t-len(k))
+            y=all_visible_indexed(q,k,val,slots,len(k),self.attn_scale or dim**-0.5)
+            return v.linear("attn_output.weight",(y*gate.sigmoid()).flatten(1))
         # SDPA requires matching dtypes. Keep FP16 cache resident, convert
         # only the query for the dense path; sparse CUDA keeps FP32 queries.
         q=q.to(k.dtype)
