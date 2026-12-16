@@ -573,7 +573,7 @@ void argmax(const at::Tensor& raw,const at::Tensor& x,const at::Tensor& q,const 
     if(n<=8){SCREEN(1);}else{SCREEN(2);}
     #undef SCREEN
     #define EXACT(Q) seed_fp32<Q><<<n,32,0,st>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),xq,cols,rows,sd,lo.data_ptr<int32_t>(),bd); \
-    refine_fp32<Q><<<dim3(32,n),128,0,st>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),xq,cols,rows,lo.data_ptr<int32_t>(),tile.data_ptr<float>(),bd)
+    refine_fp32<Q><<<dim3(quantized?128:32,n),128,0,st>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),xq,cols,rows,lo.data_ptr<int32_t>(),tile.data_ptr<float>(),bd)
     if(quantized){EXACT(true);}else{EXACT(false);}
     #undef EXACT
     extract_fp32<<<1,32,0,st>>>(bd,norm.data_ptr<float>(),err.data_ptr<float>(),out.data_ptr<int64_t>(),n);

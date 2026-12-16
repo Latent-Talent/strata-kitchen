@@ -28,12 +28,17 @@ class HeadScreen:
             return torch.where(torch.isfinite(v),i,-1)
         q=torch.empty(n,self.cols//32*36,device=dev,dtype=torch.uint8)
         q81_out(x,q)
-        b=q.reshape(n,-1,36)
-        dx=b[...,:2].contiguous().view(torch.float16).float()
-        xq=(dx*b[...,4:].contiguous().view(torch.int8).float()).reshape_as(x)
-        # In Q81 mode screen and exact refinement both consume the same codes.
-        err=(x-xq).reshape(n,8,-1).square().sum(-1).sqrt().contiguous()
-        if quantized:err=torch.where(torch.isfinite(err),torch.zeros_like(err),err)
+        if quantized:
+            # The screen and refinement consume identical Q81 codes.
+            # q81_store emits a NaN scale for a nonfinite input and the
+            # native prep/extract check rejects a nonfinite norm.
+            # No need to dequantize and subtract the original activation.
+            err=x.new_zeros(n,8)
+        else:
+            b=q.reshape(n,-1,36)
+            dx=b[...,:2].contiguous().view(torch.float16).float()
+            xq=(dx*b[...,4:].contiguous().view(torch.int8).float()).reshape_as(x)
+            err=(x-xq).reshape(n,8,-1).square().sum(-1).sqrt().contiguous()
         f=lambda *shape:torch.empty(shape,device=dev,dtype=torch.float32)
         l=lambda:torch.empty(n,device=dev,dtype=torch.long)
         out=l()

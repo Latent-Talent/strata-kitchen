@@ -132,7 +132,7 @@ def prefill_sequence(model,ids,state,check,chunk=256,retain_hidden=True):
     return y,torch.cat(chunks,0) if retain_hidden else h
 
 def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_mode=None,prefill_chunk=512):
-    if depth not in (1,2,4,8,"adaptive","cost") or commit not in ("prefix","replay"):raise ValueError("Invalid speculative strategy")
+    if depth not in (1,2,4,6,8,"adaptive","cost") or commit not in ("prefix","replay"):raise ValueError("Invalid speculative strategy")
     if len(ids)<2 or max_new<1 or len(ids)+max_new>model.max_context:raise ValueError("Prompt exceeds bounded context")
     if commit=="prefix" and model.gdn_mode!="window":raise ValueError("Prefix commit requires window GDN")
     target=RequestState();draft=RequestState(position=1)
@@ -181,9 +181,9 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
                 proposals=[]
                 requested=adaptive_depth(result["rounds"]) if depth=="adaptive" else adaptive_cost_depth(result["rounds"]) if depth=="cost" else depth
                 n=min(requested,max_new-len(generated),model.max_context-target.position-1)
-                graph_draft=(getattr(model,"draft_graphs",False) and depth==4 and n==4
+                graph_draft=(getattr(model,"draft_graphs",False) and depth in (4,6,8) and n==depth
                     and draft_mode in (None,target_mode) and (dense_cap or draft.position>=model.qsa_budget+5)
-                    and draft.position+len(dt)+4<=min(model.max_context,dense_cap or model.max_context) and model.n in draft.kv_pools
+                    and draft.position+len(dt)+depth<=min(model.max_context,dense_cap or model.max_context) and model.n in draft.kv_pools
                     and not draft.kv_pools[model.n].shared and not draft.kv_pools[model.n].borrowed_tail)
                 if draft_graph is not None and not graph_draft:
                     draft_graph_runs+=draft_graph.runs;draft_graph_captures+=draft_graph.captures
@@ -192,7 +192,7 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
                 if graph_draft:
                     if draft_graph is None:
                         from .draft_graph import DraftGraph
-                        draft_graph=DraftGraph(model,draft,dense_cap=dense_cap,screen=graph.screen if graph is not None else None)
+                        draft_graph=DraftGraph(model,draft,dense_cap=dense_cap,screen=graph.screen if graph is not None else None,depth=depth)
                         draft_graph.__enter__()
                     proposals=draft_graph.refresh_and_chain(dt,dh)
                     # Speculative steps beyond the first EOS are discarded,
@@ -213,16 +213,16 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
                 del dh
                 after_draft=perf_counter()
                 window=[token]+proposals
-                use_graph=(getattr(model,"target_graphs",False) and commit=="prefix" and depth==4
-                           and len(window)==5 and (dense_cap or target.position>=model.qsa_budget+4)
-                           and target.position+8<=min(model.max_context,dense_cap or model.max_context))
+                use_graph=(getattr(model,"target_graphs",False) and commit=="prefix" and depth in (4,6,8)
+                           and len(window)==depth+1 and (dense_cap or target.position>=model.qsa_budget+4)
+                           and target.position+2*depth<=min(model.max_context,dense_cap or model.max_context))
                 if graph is not None and not use_graph:
                     graph_runs+=graph.runs;graph_captures+=graph.captures
                     graph.close();graph=None
                 if use_graph:
                     if graph is None:
                         from .graph_runtime import TargetGraphs
-                        graph=TargetGraphs(model,target,5,dense_cap=dense_cap,screen=draft_graph.screen if draft_graph is not None else None,embedding_table=draft_graph.table if draft_graph is not None else None)
+                        graph=TargetGraphs(model,target,depth+1,dense_cap=dense_cap,screen=draft_graph.screen if draft_graph is not None else None,embedding_table=draft_graph.table if draft_graph is not None else None)
                         graph.__enter__()
                     argmax,graph_keep,vh=graph.run(window)
                     saved=vy=None

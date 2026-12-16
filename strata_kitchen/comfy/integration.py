@@ -38,7 +38,7 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
     summary=report["autonomous"]
     summary['tensorcore_qsa']=model.tensorcore_qsa
     summary['activation_mode']=native_mode
-    if native_mode=='strata_i8':summary['selected_target']+='+fused_native_gu_q81'
+    if native_mode=='strata_i8':summary['selected_target']+='+hybrid_native_gu_q81+wide_dense_tile+q81_reuse+long_k6'
     if native_mode!='fp32':summary['selected_target']=summary['selected_target'].replace('strata_bitplane_fp32','strata_bitplane_q81')+'+'+native_mode
     if model.tensorcore_qsa:summary['selected_target']+='+strata_tf32_qsa'
     rendered,ids=encode_chat(tokenizer,prompt)
@@ -56,7 +56,9 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
         if len(t)+budget>model.max_context:raise ValueError("Context limit exceeded")
         item={"prompt":text,"rendered_prompt":r,"prompt_ids":t,"prompt_tokens":len(t),"requested_output":budget,"runs":[]}
         report["prompt_benchmarks"].append(item)
-        for kind in ("greedy","greedy_graph","mtp_4_same"):
+        depth=6 if native_mode=="strata_i8" and len(t)>=model.qsa_budget+4 else 4
+        item["speculative_depth"]=depth
+        for kind in ("greedy","greedy_graph",f"mtp_{depth}_same"):
             check()
             torch.cuda.reset_peak_memory_stats(model.compute_device)
             case={"name":kind,"status":"running"};summary["cases"].append(case);save()
@@ -68,7 +70,7 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
                     data["same_as_greedy"]=same_output(ref,data)
 
                 else:
-                    data=generate_window(model,t,eos,budget,check,4,"prefix",prefill_chunk=512)
+                    data=generate_window(model,t,eos,budget,check,depth,"prefix",prefill_chunk=512)
                     data["same_as_greedy"]=same_output(ref,data)
 
                 data.update(kind=kind,mode=summary["selected_target"],repeat=0,response=tokenizer.decode(data["generated_ids"],skip_special_tokens=True))
@@ -82,7 +84,7 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
                         "reference_length":len(a),"candidate_length":len(b),
                         "reference_stop":ref.get("stop_id"),"candidate_stop":data.get("stop_id")}
                     save()
-                    if kind=="mtp_4_same":
+                    if kind.startswith("mtp_"):
                         try:
                             from .parity_diagnostic import diagnose_window
                             case["same_prefix_replay"]=diagnose_window(model,t,a,data,at,check)

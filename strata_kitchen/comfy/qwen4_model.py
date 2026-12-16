@@ -182,7 +182,10 @@ class SlabView:
         if self.tensorcore_q8 and e.fmt=="Q8_0" and q is not None and 8<=len(a)<=512 and e.shape[1]<65536:
             torch.ops.strata_kitchen.dense_q8_tc_out(raw,q,out)
         elif self.dense_tile>1 and len(a)>1:
-            torch.ops.strata_kitchen.dense32_out(raw,a,out,q,("Q8_0","Q4_0","IQ4_NL").index(e.fmt),self.dense_tile)
+            # Cover the entire verification window with one weight-row
+            # load, rather than two independent four-column tiles.
+            tile=8 if self.mode=="strata_i8" and 5<=len(a)<=8 else self.dense_tile
+            torch.ops.strata_kitchen.dense32_out(raw,a,out,q,("Q8_0","Q4_0","IQ4_NL").index(e.fmt),tile)
         else:dense_out(raw,a,out,e.fmt,q)
         return out.reshape(*x.shape[:-1],e.shape[1])
     def expert(self,x,ids,scores):
@@ -210,8 +213,18 @@ class SlabView:
             sub={"group32":0,"fused8":8,"fused16":16}.get(self.mode,(8 if spec.gate_up_format=="Q4_0" else 16) if t==1 else 0)
             if self.native_verify_moe and 2<=t<=16:sub=32
             if self.mode in ('strata_q81','strata_i8') and spec.gate_up_format in ('IQ4_XS','Q4_0') and spec.down_format in ('IQ4_XS','Q4_0'):
-                sub=256 if self.mode=='strata_i8' else 64
+                # Fused GU improved single-row decode but the last
+                # measured multirow path regressed; retain qualified
+                # unfused MMA for batched verification/prefill.
+                sub=(256 if t<4 else 128) if self.mode=='strata_i8' else 64
             q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq,group32=True,fused_subwarp=sub)
+            # The shared expert immediately consumes the same input.
+            # Reuse codes written by the routed kernel instead of
+            # launching a second activation quantizer. This view's
+            # cache is cleared at the layer/capture boundary.
+            if self.reuse_q81 and self.mode in ("strata_q81","strata_i8"):
+                self._q81_source=x
+                self._q81_codes=xq
         return out
 
 @dataclass

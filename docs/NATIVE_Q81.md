@@ -41,3 +41,21 @@ selector 256 is used by native_integration. No new profile, environment
 variable, weight packing, or native allocator change. Exact buffer
 and graph replay tests compare selectors 128 and 256. GPU build and
 throughput are not yet verified.
+
+## Wider verification and decode traffic
+5ca3cdc1 passed all six cases. The 4K graph greedy improved to 87.72
+t/s; long MTP was 113.99 t/s versus 116.63 on the prior commit.
+One measured 128-token segment reached 149.44 t/s. This candidate
+retains fused GU for fewer than four rows and qualified unfused MMA
+for wider batches, reuses the routed input Q81 codes for the shared
+expert, removes the redundant dequantize/residual calculation from
+the quantized bitplane head, and schedules 128 refinement CTAs per
+token rather than 32 (FP32 path unchanged). Dense Q81 projections
+reuse each weight row across up to eight columns; widths five to
+eight use one tile. The integration runs K6 on the long INT8 case
+and K4 on the short case, with unchanged strict greedy parity, so
+the same six-case suite measures wider speculative amortization.
+Both target verification and draft refresh/chain graphs support
+fixed K4/K6/K8. No extra launch settings or policy sweep. Longer
+speculation may waste draft/verify work on low-acceptance prompts;
+the speed and additional graph allocation must be measured.
