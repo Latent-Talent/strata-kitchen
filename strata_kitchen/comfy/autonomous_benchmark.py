@@ -34,7 +34,7 @@ class QualificationFailure(Exception):pass
 def configure(model,name):
     model.mode,model.gdn_mode,model.attention_mode=POLICIES[name]
     model.dense_tile=1;model.fused_gdn=False;model.runtime_optimized=False;model.fused_hc=False;model.reuse_workspace=False;model.fast_routing=False
-    model.strata_router=False;model.tensorcore_q8=False;model.replay_gdn=False;model.native_verify_moe=False;model.target_graphs=False;model.draft_graphs=False;model.bitplane_head=False
+    model.strata_router=False;model.tensorcore_q8=False;model.replay_gdn=False;model.native_verify_moe=False;model.target_graphs=False;model.draft_graphs=False;model.bitplane_head=False;model.tensorcore_qsa=False
 
 def sync(model):
     if model.compute_device.type=="cuda":torch.cuda.synchronize(model.compute_device)

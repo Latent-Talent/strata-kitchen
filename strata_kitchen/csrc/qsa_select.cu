@@ -174,6 +174,154 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
 
 
 
+// Adapted from llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d:
+// ggml/src/ggml-cuda/{mmf.cuh,mma.cuh,unary.cu,binbcast.cu}.
+// MIT License
+// Copyright (c) 2023-2026 The ggml authors
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+
+namespace tc_score {
+constexpr int D=128, HEADS=4, R=4, ROWS=32, WARPS=2, STRIDE=36, COMBINE=68;
+__device__ __forceinline__ float tf32(float x){
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t y;asm("cvt.rn.tf32.f32 %0, %1;":"=r"(y):"f"(x));return __uint_as_float(y);
+#else
+    return x;
+#endif
+}
+struct TileA { uint32_t x[4]; };
+struct TileB { uint32_t x[2]; };
+struct TileC { float x[4]={0.0f,0.0f,0.0f,0.0f}; };
+#if !defined(__HIPCC__)
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void load_a(TileA& a,const float* p) {
+    const float* src=p+(threadIdx.x%16)*STRIDE+(threadIdx.x/16)*4;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.b16 {%0,%1,%2,%3}, [%4];"
+        : "=r"(a.x[0]),"=r"(a.x[1]),"=r"(a.x[2]),"=r"(a.x[3]):"l"(src));
+}
+__device__ __forceinline__ void load_b(TileB& b,const float* p) {
+    const float* src=p+(threadIdx.x%8)*STRIDE+((threadIdx.x/8)*4)%8;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.b16 {%0,%1}, [%2];"
+        : "=r"(b.x[0]),"=r"(b.x[1]):"l"(src));
+}
+__device__ __forceinline__ void mma(TileC& c,const TileA& a,const TileB& b) {
+    // Inputs were explicitly rounded to TF32 in the shared tile.
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c.x[0]),"+f"(c.x[1]),"+f"(c.x[2]),"+f"(c.x[3])
+        : "r"(a.x[0]),"r"(a.x[1]),"r"(a.x[2]),"r"(a.x[3]),"r"(b.x[0]),"r"(b.x[1]));
+}
+#endif
+__global__ __launch_bounds__(64,1) void score_kernel(
+        const float* __restrict__ pooled,const float* __restrict__ query,
+        int64_t first,const int64_t* __restrict__ pos,
+        int max_blocks,float* __restrict__ cells) {
+    int query_id=blockIdx.y;
+    int n=int((pos?*pos+1:first)+query_id);
+    int full=min(max_blocks,max(0,n/R));
+    query+=query_id*HEADS*D;
+    cells+=query_id*max_blocks;
+    const int row0=blockIdx.x*ROWS;
+    if(row0>=full)return;
+    const int lane=threadIdx.x,warp=threadIdx.y;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    // Turing (STRATA_EXPERIMENTAL_SM75, a layer-split stage): no tf32 mma.  The same scores with FP32 FMAs, one row
+    // per thread of the first warp - rounded differently from the tensor-core path (FP32 instead of TF32 inputs).
+    if(warp!=0)return;
+    const int row=row0+lane;
+    if(row>=full)return;
+    float h[HEADS];
+    for(int j=0;j<HEADS;++j){
+        float acc=0.0f;
+        for(int d=0;d<D;++d)acc=fmaf(pooled[size_t(row)*D+d],query[j*D+d],acc);
+        h[j]=fmaxf(acc,0.0f);
+    }
+    float sum=__fadd_rn(__fadd_rn(__fadd_rn(h[0],h[1]),h[2]),h[3]);
+
+    
+    cells[row]=sum;
+#else
+    __shared__ __align__(16) float shared[WARPS*16*STRIDE];
+    float* tile=shared+warp*16*STRIDE;
+    TileC c[2];
+    // mmf's launch heuristic picks2warps for K128. Each warp accumulates
+    // K[warp*32,warp*32+32), then K[warp*32+64,warp*32+96).
+    for(int col=warp*32+lane;col<D;col+=WARPS*32){
+        TileA a[2][4];
+#pragma unroll
+        for(int ia=0;ia<2;++ia){
+            __syncwarp();
+#pragma unroll
+            for(int i=0;i<16;++i){
+                const int row=row0+ia*16+i;
+                tile[i*STRIDE+lane]=row<full?tf32(pooled[size_t(row)*D+col]):0.0f;
+            }
+            __syncwarp();
+#pragma unroll
+            for(int k=0;k<4;++k)load_a(a[ia][k],tile+k*8);
+        }
+        __syncwarp();
+#pragma unroll
+        for(int h=0;h<8;++h)tile[h*STRIDE+lane]=h<HEADS?tf32(query[h*D+col]):0.0f;
+        __syncwarp();
+#pragma unroll
+        for(int k=0;k<4;++k){
+            TileB b;load_b(b,tile+k*8);
+#pragma unroll
+            for(int ia=0;ia<2;++ia)mma(c[ia],a[ia][k],b);
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for(int ia=0;ia<2;++ia){
+#pragma unroll
+        for(int l=0;l<4;++l){
+            const int i=warp*ROWS+ia*16+(l/2)*8+lane/4;
+            const int h=(lane%4)*2+l%2;
+            shared[h*COMBINE+i]=c[ia].x[l];
+        }
+    }
+    __syncthreads();
+    // In the reference: +0 then warp0 partial then warp1 partial, followed
+    // by materialized ReLU, CONT(head0), ADD(head1), ADD(head2), ADD(head3).
+    if(warp==0){
+        const int row=row0+lane;
+        if(row>=full)return;
+        float h[HEADS];
+#pragma unroll
+        for(int j=0;j<HEADS;++j){
+            float v=__fadd_rn(0.0f,shared[j*COMBINE+lane]);
+            v=__fadd_rn(v,shared[j*COMBINE+ROWS+lane]);
+            h[j]=fmaxf(v,0.0f);
+        }
+        float sum=__fadd_rn(__fadd_rn(__fadd_rn(h[0],h[1]),h[2]),h[3]);
+    
+        
+        // The live causal mask is +0. Invalid/padded cells are never exported.
+        sum=__fadd_rn(sum,0.0f);
+        cells[row]=sum;
+    }
+#endif
+}
+
+#endif
+
+}
+
 void select_cuda(const at::Tensor& qi,const at::Tensor& pooled,at::Tensor scores,at::Tensor ids,at::Tensor valid,int64_t first,int64_t budget) {
     auto dev=qi.device();
     for(const auto* a:{&qi,&pooled})TORCH_CHECK(a->is_cuda()&&a->device()==dev&&a->is_contiguous()&&a->scalar_type()==at::kFloat&&!a->requires_grad(),"Invalid QSA input");
@@ -195,7 +343,7 @@ void select_cuda(const at::Tensor& qi,const at::Tensor& pooled,at::Tensor scores
     block_topk_kernel<<<n,TOPK_T,0,stream.stream()>>>(scores.data_ptr<float>(),first,ng,cap,budget,ids.data_ptr<int64_t>(),valid.data_ptr<bool>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-void select_dev_cuda(const at::Tensor& qi,const at::Tensor& pooled,at::Tensor scores,at::Tensor ids,at::Tensor valid,const at::Tensor& pos,int64_t budget){
+void select_dev_cuda(const at::Tensor& qi,const at::Tensor& pooled,at::Tensor scores,at::Tensor ids,at::Tensor valid,const at::Tensor& pos,int64_t budget,bool tensorcore){
  auto dev=qi.device();
  for(const auto* a:{&qi,&pooled,&pos})TORCH_CHECK(a->is_cuda()&&a->device()==dev&&a->is_contiguous()&&!a->requires_grad(),"Invalid device QSA input");
  TORCH_CHECK(qi.scalar_type()==at::kFloat&&pooled.scalar_type()==at::kFloat&&pos.scalar_type()==at::kLong&&pos.numel()==1,"Invalid device QSA dtype");
@@ -208,11 +356,12 @@ void select_dev_cuda(const at::Tensor& qi,const at::Tensor& pooled,at::Tensor sc
  for(const auto* a:{&qi,&pooled,&pos})for(const auto* z:{&scores,&ids,&valid})TORCH_CHECK(!overlap(*a,*z),"Device QSA overlap");
  TORCH_CHECK(!overlap(scores,ids)&&!overlap(scores,valid)&&!overlap(ids,valid),"Device QSA output overlap");
  c10::cuda::CUDAGuard guard(dev);auto st=c10::cuda::getCurrentCUDAStream(qi.get_device());
- block_scores_kernel<<<dim3((ng+SCORE_WARPS-1)/SCORE_WARPS,n),SCORE_WARPS*32,0,st.stream()>>>(pooled.data_ptr<float>(),qi.data_ptr<float>(),0,ng,scores.data_ptr<float>(),pos.data_ptr<int64_t>());
+ if(tensorcore)tc_score::score_kernel<<<dim3((ng+31)/32,n),dim3(32,2),0,st.stream()>>>(pooled.data_ptr<float>(),qi.data_ptr<float>(),0,pos.data_ptr<int64_t>(),int(ng),scores.data_ptr<float>());
+ else block_scores_kernel<<<dim3((ng+SCORE_WARPS-1)/SCORE_WARPS,n),SCORE_WARPS*32,0,st.stream()>>>(pooled.data_ptr<float>(),qi.data_ptr<float>(),0,ng,scores.data_ptr<float>(),pos.data_ptr<int64_t>());
  C10_CUDA_KERNEL_LAUNCH_CHECK();
  block_topk_kernel<<<n,TOPK_T,0,st.stream()>>>(scores.data_ptr<float>(),0,ng,cap,budget,ids.data_ptr<int64_t>(),valid.data_ptr<bool>(),pos.data_ptr<int64_t>());
  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }
-TORCH_LIBRARY_FRAGMENT(strata_kitchen,m){m.def("qsa_select_dev_out(Tensor qi, Tensor pooled, Tensor(a!) scores, Tensor(b!) ids, Tensor(c!) valid, Tensor pos, int budget) -> ()");m.def("qsa_select_out(Tensor qi, Tensor pooled, Tensor(a!) scores, Tensor(b!) ids, Tensor(c!) valid, int first, int budget) -> ()");}
+TORCH_LIBRARY_FRAGMENT(strata_kitchen,m){m.def("qsa_select_dev_out(Tensor qi, Tensor pooled, Tensor(a!) scores, Tensor(b!) ids, Tensor(c!) valid, Tensor pos, int budget, bool tensorcore=False) -> ()");m.def("qsa_select_out(Tensor qi, Tensor pooled, Tensor(a!) scores, Tensor(b!) ids, Tensor(c!) valid, int first, int budget) -> ()");}
 TORCH_LIBRARY_IMPL(strata_kitchen,CUDA,m){m.impl("qsa_select_out",&select_cuda);m.impl("qsa_select_dev_out",&select_dev_cuda);}

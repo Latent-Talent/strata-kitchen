@@ -131,7 +131,7 @@ class TargetGraphs:
         ids=torch.empty(t,width,device=x.device,dtype=torch.long)
         valid=torch.empty_like(ids,dtype=torch.bool)
         scores=x.new_empty(t,len(pooled))
-        torch.ops.strata_kitchen.qsa_select_dev_out(qi.contiguous(),pooled,scores,ids,valid,self.pos-self.origin,m.qsa_budget)
+        torch.ops.strata_kitchen.qsa_select_dev_out(qi.contiguous(),pooled,scores,ids,valid,self.pos-self.origin,m.qsa_budget,getattr(m,'tensorcore_qsa',False))
         out=torch.empty_like(q.contiguous())
         tmp=x.new_empty(t,q.shape[1],(width+31)//32,dim+2)
         torch.ops.strata_kitchen.qsa_indexed_out(q.contiguous(),pool.k,pool.v,ids,valid,tmp,out,m.attn_scale or dim**-0.5)

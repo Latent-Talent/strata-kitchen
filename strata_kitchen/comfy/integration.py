@@ -18,6 +18,10 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
     model.target_graphs=True
     model.draft_graphs=True
     model.bitplane_head=True
+    # Upstream TF32 scorer is exposed but not silently substituted for
+    # the qualified FP32 scoring contract. Enable for a deliberate comparison.
+    import os
+    model.tensorcore_qsa=os.environ.get('STRATA_QSA_TF32','0')=='1'
     model.replay_gdn=True
     model.indexed_cuda=True
     model.qsa_query_tile=32
@@ -25,6 +29,8 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
     report["prompt_benchmarks"]=[]
     report["autonomous"]={"profile":profile,"cases":[],"selected_target":"runtime_hc_reuse+fp16_kv+native_radix_qsa+gdn_device_commit+strata_router_bf16+target_verify_graph+device_draft_refresh_chain+short_dense_graph+strata_bitplane_fp32"}
     summary=report["autonomous"]
+    summary['tensorcore_qsa']=model.tensorcore_qsa
+    if model.tensorcore_qsa:summary['selected_target']+='+strata_tf32_qsa'
     rendered,ids=encode_chat(tokenizer,prompt)
     tasks=[(prompt,rendered,ids,min(max_new,128),stops)]
     if run_suite:

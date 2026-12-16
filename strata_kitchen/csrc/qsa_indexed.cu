@@ -46,10 +46,77 @@ template<typename T> __global__ void qsa_split(
  tmp[base+lane]=a;
  if(lane==0){tmp[base+D]=maximum;tmp[base+D+1]=denom;}
 }
+// Adapted from Strata qsa_decode_attn.cu attn_chunk_body at
+// 68d642db54d4e41054f74ff09d9d173dbcaa446d (MIT, Niko1221 and contributors).
+// Upstream shares one KV load across G query heads. Here token-major
+// FP16 pools and explicit valid IDs replace page-table lookup. The
+// pre-existing 32-cell split/partial layout remains the same.
+template<int G>
+__global__ void qsa_split_gqa(const float* q,const half* k,const half* v,
+ const int64_t* ids,const bool* valid,float* tmp,int nk,int ctx,int width,int splits,float scale){
+ const int row=blockIdx.x,kh=blockIdx.y,split=blockIdx.z;
+ const int t=threadIdx.x,lane=t&31,warp=t>>5,nq=nk*G;
+ const int begin=split*TILE;
+ __shared__ __align__(16) float sq[G][D];
+ __shared__ float sp[G][TILE];
+ __shared__ int positions[TILE];
+ for(int i=t;i<G*D;i+=256)sq[i/D][i%D]=q[(row*nq+kh*G)*D+i];
+ if(t<TILE){
+   int col=begin+t;
+   int64_t pos=col<width?ids[row*width+col]:-1;
+   positions[t]=(col<width&&valid[row*width+col]&&pos>=0&&pos<ctx)?int(pos):-1;
+ }
+ __syncthreads();
+ // Each warp processes one cell at a time, reuses its K values for
+ // every query head. Preserve the former strided FP32 dot order.
+ for(int c=warp;c<TILE;c+=8){
+   int pos=positions[c];
+   if(pos<0){if(lane<G)sp[lane][c]=-INFINITY;continue;}
+   float k8[8];
+   #pragma unroll
+   for(int j=0;j<8;++j)k8[j]=__half2float(k[(int64_t(pos)*nk+kh)*D+j*32+lane]);
+   #pragma unroll
+   for(int h=0;h<G;++h){
+     float dot=0;
+     #pragma unroll
+     for(int j=0;j<8;++j)dot+=sq[h][j*32+lane]*k8[j];
+     for(int d=16;d;d>>=1)dot+=__shfl_down_sync(0xffffffff,dot,d);
+     if(lane==0)sp[h][c]=dot*scale;
+   }
+ }
+ __syncthreads();
+ // Parallel warp softmax, matching upstream per-head chunk normalization.
+ for(int h=warp;h<G;h+=8){
+   float a=sp[h][lane],m=a;
+   for(int d=16;d;d>>=1)m=fmaxf(m,__shfl_xor_sync(0xffffffff,m,d));
+   float w=positions[lane]>=0?expf(a-m):0.f;
+   sp[h][lane]=w;
+   float l=w;
+   for(int d=16;d;d>>=1)l+=__shfl_xor_sync(0xffffffff,l,d);
+   if(lane==0){
+     int64_t base=((int64_t(row)*nq+kh*G+h)*splits+split)*(D+2);
+     tmp[base+D]=m;tmp[base+D+1]=l;
+   }
+ }
+ __syncthreads();
+ float acc[G]={};
+ for(int c=0;c<TILE;++c){
+   int pos=positions[c];if(pos<0)continue;
+   float value=__half2float(v[(int64_t(pos)*nk+kh)*D+t]);
+   #pragma unroll
+   for(int h=0;h<G;++h)acc[h]=fmaf(sp[h][c],value,acc[h]);
+ }
+ #pragma unroll
+ for(int h=0;h<G;++h){
+   int64_t base=((int64_t(row)*nq+kh*G+h)*splits+split)*(D+2);
+   tmp[base+t]=acc[h];
+ }
+}
 __global__ void qsa_merge(const float* tmp,float* out,int nq,int splits){
  int row=blockIdx.x,head=blockIdx.y,d=threadIdx.x;
  int base=(row*nq+head)*splits*(D+2);
  __shared__ float m,den;
+ __shared__ float merge_weights[256];
  if(d==0){
    float mx=-INFINITY,s=0;
    for(int j=0;j<splits;++j)mx=fmaxf(mx,tmp[base+j*(D+2)+D]);
@@ -60,10 +127,12 @@ __global__ void qsa_merge(const float* tmp,float* out,int nq,int splits){
    m=mx;den=s;
  }
  __syncthreads();
+ if(d<splits){int p=base+d*(D+2);merge_weights[d]=tmp[p+D+1]>0?expf(tmp[p+D]-m):0.f;}
+ __syncthreads();
  float a=0;
  for(int j=0;j<splits;++j){
    int p=base+j*(D+2);
-   if(tmp[p+D+1]>0)a+=tmp[p+d]*expf(tmp[p+D]-m);
+   if(tmp[p+D+1]>0)a+=tmp[p+d]*merge_weights[j];
  }
  out[(row*nq+head)*D+d]=den>0?a/den:NAN;
 }
@@ -84,7 +153,8 @@ void qsa_indexed_cuda(const at::Tensor& q,const at::Tensor& k,const at::Tensor& 
  c10::cuda::CUDAGuard guard(dev);auto st=c10::cuda::getCurrentCUDAStream(q.get_device());
  dim3 grid(n,nq,splits);
  #define RUN(T, KP, VP) qsa_split<T><<<grid,256,0,st.stream()>>>(q.data_ptr<float>(),KP,VP,ids.data_ptr<int64_t>(),valid.data_ptr<bool>(),tmp.data_ptr<float>(),nq,nk,ctx,width,splits,float(scale))
- if(k.scalar_type()==at::kHalf){RUN(half,reinterpret_cast<const half*>(k.data_ptr<at::Half>()),reinterpret_cast<const half*>(v.data_ptr<at::Half>()));}
+ if(k.scalar_type()==at::kHalf&&nq/nk==8){qsa_split_gqa<8><<<dim3(n,nk,splits),256,0,st.stream()>>>(q.data_ptr<float>(),reinterpret_cast<const half*>(k.data_ptr<at::Half>()),reinterpret_cast<const half*>(v.data_ptr<at::Half>()),ids.data_ptr<int64_t>(),valid.data_ptr<bool>(),tmp.data_ptr<float>(),nk,ctx,width,splits,float(scale));}
+ else if(k.scalar_type()==at::kHalf){RUN(half,reinterpret_cast<const half*>(k.data_ptr<at::Half>()),reinterpret_cast<const half*>(v.data_ptr<at::Half>()));}
  else {RUN(float,k.data_ptr<float>(),v.data_ptr<float>());}
  #undef RUN
  C10_CUDA_KERNEL_LAUNCH_CHECK();
