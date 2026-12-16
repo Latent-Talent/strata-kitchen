@@ -242,6 +242,7 @@ class Qwen4TextModel(torch.nn.Module):
         self.tensorcore_q8=False
         self.native_verify_moe=False
         self.target_graphs=False
+        self.draft_graphs=False
         self.profile_callback=None
         if ckpt.architecture!="qwen4exp" or ckpt.nextn_predict_layers!=1:raise ValueError("Expected qwen4exp with one MTP block")
         reader=ckpt.readers[0];prefix=ckpt.architecture+"."

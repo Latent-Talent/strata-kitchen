@@ -16,12 +16,13 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
     model.tensorcore_q8=False
     model.native_verify_moe=False
     model.target_graphs=True
+    model.draft_graphs=True
     model.replay_gdn=True
     model.indexed_cuda=True
     model.qsa_query_tile=32
     model.attention_mode="gqa"
     report["prompt_benchmarks"]=[]
-    report["autonomous"]={"profile":profile,"cases":[],"selected_target":"runtime_hc_reuse+fp16_kv+native_radix_qsa+gdn_device_commit+strata_router_bf16+target_verify_graph"}
+    report["autonomous"]={"profile":profile,"cases":[],"selected_target":"runtime_hc_reuse+fp16_kv+native_radix_qsa+gdn_device_commit+strata_router_bf16+target_verify_graph+device_draft_chain"}
     summary=report["autonomous"]
     rendered,ids=encode_chat(tokenizer,prompt)
     tasks=[(prompt,rendered,ids,min(max_new,128),stops)]

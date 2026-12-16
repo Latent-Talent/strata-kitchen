@@ -91,18 +91,19 @@ class TargetGraphs:
         q=text_rope(rms(q,v.plain("attn_q_norm.weight"),m.eps),positions,m.nrot,m.rope_base,m.rope_factor,rope)
         k=text_rope(rms(k,v.plain("attn_k_norm.weight"),m.eps),positions,m.nrot,m.rope_base,m.rope_factor,rope)
         pool=gs.kv_pools[i]
-        pool.k.index_copy_(0,positions,k.to(pool.k.dtype))
-        pool.v.index_copy_(0,positions,val.to(pool.v.dtype))
+        slots=positions-self.origin
+        pool.k.index_copy_(0,slots,k.to(pool.k.dtype))
+        pool.v.index_copy_(0,slots,val.to(pool.v.dtype))
         raw,pooled=gs.index[i]
-        raw.index_copy_(0,positions,v.linear("indexer.k_proj.weight",x))
+        raw.index_copy_(0,slots,v.linear("indexer.k_proj.weight",x))
         # At most ceil(width/4)+1 groups are touched. Pad the last
         # incomplete group with stale/zero rows; it is excluded by the
         # selector until its four tokens become visible.
-        gi=(positions[0]//4)+self.group_steps
+        gi=(slots[0]//4)+self.group_steps
         gi=gi.clamp(max=len(pooled)-1)
         ix=gi[:,None]*4+self.group_cols
         mean=raw[ix].mean(1)
-        norm=text_rope(rms(mean,v.plain("indexer.k_norm.weight"),m.eps)[:,None,:],gi*4,m.nrot,m.rope_base,m.rope_factor)[:,0,:]
+        norm=text_rope(rms(mean,v.plain("indexer.k_norm.weight"),m.eps)[:,None,:],gi*4+self.origin,m.nrot,m.rope_base,m.rope_factor)[:,0,:]
         # Duplicate terminal indices carry identical values.
         pooled.index_copy_(0,gi,norm)
         qi=v.linear("indexer.q_proj.weight",x).reshape(t,-1,raw.shape[-1])
@@ -111,7 +112,7 @@ class TargetGraphs:
         ids=torch.empty(t,width,device=x.device,dtype=torch.long)
         valid=torch.empty_like(ids,dtype=torch.bool)
         scores=x.new_empty(t,len(pooled))
-        torch.ops.strata_kitchen.qsa_select_dev_out(qi.contiguous(),pooled,scores,ids,valid,self.pos,m.qsa_budget)
+        torch.ops.strata_kitchen.qsa_select_dev_out(qi.contiguous(),pooled,scores,ids,valid,self.pos-self.origin,m.qsa_budget)
         out=torch.empty_like(q.contiguous())
         tmp=x.new_empty(t,q.shape[1],(width+31)//32,dim+2)
         torch.ops.strata_kitchen.qsa_indexed_out(q.contiguous(),pool.k,pool.v,ids,valid,tmp,out,m.attn_scale or dim**-0.5)

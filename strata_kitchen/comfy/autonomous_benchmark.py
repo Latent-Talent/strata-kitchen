@@ -34,7 +34,7 @@ class QualificationFailure(Exception):pass
 def configure(model,name):
     model.mode,model.gdn_mode,model.attention_mode=POLICIES[name]
     model.dense_tile=1;model.fused_gdn=False;model.runtime_optimized=False;model.fused_hc=False;model.reuse_workspace=False;model.fast_routing=False
-    model.strata_router=False;model.tensorcore_q8=False;model.replay_gdn=False;model.native_verify_moe=False;model.target_graphs=False
+    model.strata_router=False;model.tensorcore_q8=False;model.replay_gdn=False;model.native_verify_moe=False;model.target_graphs=False;model.draft_graphs=False
 
 def sync(model):
     if model.compute_device.type=="cuda":torch.cuda.synchronize(model.compute_device)
@@ -153,6 +153,7 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
     generated=[];stop=None
     graph=None
     graph_runs=0;graph_captures=0
+    draft_graph=None;draft_graph_runs=0;draft_graph_captures=0
     if first in stops:stop=first
     elif max_new==1:generated.append(first)
     else:
@@ -176,19 +177,39 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
                 dy,dh=draft_call(dt,dh,draft,check)
                 # Only the guaranteed row + refreshed accepted rows are kept
                 # in drafter. Chain extra predictions on a throwaway state.
-                proposed=pick(dy)
                 proposals=[]
                 requested=adaptive_depth(result["rounds"]) if depth=="adaptive" else adaptive_cost_depth(result["rounds"]) if depth=="cost" else depth
                 n=min(requested,max_new-len(generated),model.max_context-target.position-1)
-                # K=1 (or immediate EOS) does not use a speculative chain at all.
-                chain=fork_state(draft,borrow_tail=getattr(model,"replay_gdn",False)) if not optimized or (n>1 and proposed not in stops) else None
-                chain_hidden=dh[-1:].contiguous() if chain is not None else None
-                for j in range(n):
-                    proposals.append(proposed)
-                    if proposed in stops or j+1==n:break
-                    dy,hh=draft_call([proposed],chain_hidden,chain,check)
-                    chain_hidden=hh[-1:].contiguous();proposed=pick(dy)
-                del chain,chain_hidden,dy,dh
+                graph_draft=(getattr(model,"draft_graphs",False) and depth==4 and n==4
+                    and draft_mode in (None,target_mode) and draft.position>=model.qsa_budget+5
+                    and draft.position+4<=model.max_context and model.n in draft.kv_pools
+                    and not draft.kv_pools[model.n].shared and not draft.kv_pools[model.n].borrowed_tail)
+                if draft_graph is not None and not graph_draft:
+                    draft_graph_runs+=draft_graph.runs;draft_graph_captures+=draft_graph.captures
+                    draft_graph.close();draft_graph=None
+                if graph_draft:
+                    if draft_graph is None:
+                        from .draft_graph import DraftGraph
+                        draft_graph=DraftGraph(model,draft)
+                        draft_graph.__enter__()
+                    value,idx=dy[-1].max(-1)
+                    first_dev=torch.where(torch.isfinite(value),idx,-1)
+                    proposals=draft_graph.run_chain(first_dev,dh[-1:])
+                    # Speculative steps beyond the first EOS are discarded,
+                    # exactly like the eager chain.
+                    for j,p in enumerate(proposals):
+                        if p in stops:proposals=proposals[:j+1];break
+                else:
+                    proposed=pick(dy)
+                    chain=fork_state(draft,borrow_tail=getattr(model,"replay_gdn",False)) if not optimized or (n>1 and proposed not in stops) else None
+                    chain_hidden=dh[-1:].contiguous() if chain is not None else None
+                    for j in range(n):
+                        proposals.append(proposed)
+                        if proposed in stops or j+1==n:break
+                        dy,hh=draft_call([proposed],chain_hidden,chain,check)
+                        chain_hidden=hh[-1:].contiguous();proposed=pick(dy)
+                    del chain,chain_hidden
+                del dy,dh
                 after_draft=perf_counter()
                 window=[token]+proposals
                 use_graph=(getattr(model,"target_graphs",False) and commit=="prefix" and depth==4
@@ -263,10 +284,15 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
                     segment_start=now;segment_tokens=len(generated);segment_tried=result["draft_tried"];segment_accepted=result["draft_accepted"]
                 if stop is not None:break
         finally:
-            if graph is not None:
-                graph_runs+=graph.runs;graph_captures+=graph.captures
-                graph.close()
-    result.update(graph_rounds=graph_runs,graph_captures=graph_captures)
+            try:
+                if draft_graph is not None:
+                    draft_graph_runs+=draft_graph.runs;draft_graph_captures+=draft_graph.captures
+                    draft_graph.close()
+            finally:
+                if graph is not None:
+                    graph_runs+=graph.runs;graph_captures+=graph.captures
+                    graph.close()
+    result.update(graph_rounds=graph_runs,graph_captures=graph_captures,draft_graph_rounds=draft_graph_runs,draft_graph_captures=draft_graph_captures)
     sync(model);elapsed=perf_counter()-begin;dec=max(0.,elapsed-ttft)
     result.update(generated_ids=generated,stop_id=stop,prefill_seconds=prefill,ttft_seconds=ttft,
         decode_seconds=dec,total_seconds=elapsed,prefill_tokens_per_second=len(ids)/max(prefill,1e-9),
