@@ -496,7 +496,7 @@ template<int F> __device__ __forceinline__ int group_code4(const uint8_t* p,int 
         return int(__vsub4(unsigned(mag)^unsigned(mask),unsigned(mask)));
     }
 }
-template<int F,int TILE,bool GU>
+template<int F,int TILE,bool GU,bool STRATA_IQ4=false>
 __device__ __forceinline__ void full_group_dot(const uint8_t* wr,const uint8_t* ur,
                      int g,const uint8_t* const (&a)[TILE],int n,int64_t block,
                      const uint32_t* grid,float (&s)[TILE],float (&u)[TILE]) {
@@ -527,6 +527,18 @@ __device__ __forceinline__ void full_group_dot(const uint8_t* wr,const uint8_t* 
         if constexpr(F==0) {
             s[t]+=d*(w.d*acc[t]-w.m*sum[t]);
             if constexpr(GU)u[t]+=d*(up.d*accu[t]-up.m*sum[t]);
+        } else if constexpr(F==1 && STRATA_IQ4) {
+            // Strata native_mmvq.cu iq4_xs_q8_dot, MIT ggml authors:
+            // multiply signed IQ4_XS scale in the integer domain, then
+            // multiply the two FP16 scales and the integer dot.
+            int high=wr[2]|(int(wr[3])<<8);
+            int ls=((wr[4+g/2]>>(4*(g&1)))&15)|(((high>>(2*g))&3)<<4);
+            s[t]+=(half_at(wr)*d)*float(acc[t]*(ls-32));
+            if constexpr(GU){
+                int uh=ur[2]|(int(ur[3])<<8);
+                int us=((ur[4+g/2]>>(4*(g&1)))&15)|(((uh>>(2*g))&3)<<4);
+                u[t]+=(half_at(ur)*d)*float(accu[t]*(us-32));
+            }
         } else {
             s[t]+=(d*w.d)*acc[t];
             if constexpr(GU)u[t]+=(d*up.d)*accu[t];
@@ -534,7 +546,7 @@ __device__ __forceinline__ void full_group_dot(const uint8_t* wr,const uint8_t* 
     }
 }
 
-template<int F,int B,int TILE,bool GU,bool GROUP32>
+template<int F,int B,int TILE,bool GU,bool GROUP32,bool STRATA_IQ4=false,bool SMALL_ONLY=false>
 __global__ void grouped_q81(const uint8_t* raw,const uint8_t* x,const int32_t* plan,
                              float* dst,int e,int k,int64_t h,int64_t f,int64_t stride,int64_t down_off) {
     const int group_id=blockIdx.y;
@@ -551,6 +563,7 @@ __global__ void grouped_q81(const uint8_t* raw,const uint8_t* x,const int32_t* p
     const int32_t* groups=plan+1;
     const int32_t* starts=groups+e;
     const int32_t* entries=starts+e+1;
+    if constexpr(SMALL_ONLY) if(starts[group_id+1]-starts[group_id]>=4)return;
     const uint8_t* blob=raw+int64_t(groups[group_id])*stride;
     const uint8_t* wr=blob+(GU?0:down_off)+row*rb;
     const uint8_t* ur=GU?blob+(f+row)*rb:nullptr;
@@ -566,7 +579,7 @@ __global__ void grouped_q81(const uint8_t* raw,const uint8_t* x,const int32_t* p
         if constexpr(GROUP32) {
             const int g=lane&7;
             for(int64_t b=lane>>3;b<cols/256;b+=4) {
-                full_group_dot<F,TILE,GU>(wr+b*B,GU?ur+b*B:nullptr,g,a,n,b,grid,s,u);
+                full_group_dot<F,TILE,GU,STRATA_IQ4>(wr+b*B,GU?ur+b*B:nullptr,g,a,n,b,grid,s,u);
             }
         } else {
             for(int64_t b=0;b<cols/256;++b) {
@@ -599,6 +612,80 @@ __global__ void grouped_q81(const uint8_t* raw,const uint8_t* x,const int32_t* p
     }
 }
 
+
+
+// INT8 m16n8k32 operand layout follows upstream Strata vhead_bitplane.cu
+// (MIT, Niko1221 and contributors; pinned 68d642db54d4e41054f74ff09d9d173dbcaa446d).
+// Adapted here for direct, unrepacked IQ4_XS and Q4_0 routed expert rows.
+__device__ __forceinline__ void expert_mma(int (&d)[4],uint32_t a0,uint32_t a1,uint32_t a2,uint32_t a3,uint32_t b0,uint32_t b1){
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3])
+      : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1));
+}
+template<int F> __device__ __forceinline__ float native_group_scaled(const uint8_t* w,int g,float dx,int dot){
+    if constexpr(F==1){
+        int high=w[2]|(int(w[3])<<8);
+        int ls=((w[4+g/2]>>(4*(g&1)))&15)|(((high>>(2*g))&3)<<4);
+        return (half_at(w)*dx)*float(dot*(ls-32));
+    }else return (half_at(w+18*g)*dx)*float(dot);
+}
+template<int F,int B,bool GU>
+__global__ void grouped_i8_mma(const uint8_t* raw,const uint8_t* x,const int32_t* plan,float* dst,
+    int e,int k,int64_t h,int64_t f,int64_t stride,int64_t down_off){
+    const int group=blockIdx.y;
+    if(group>=plan[0])return;
+    const int32_t* groups=plan+1;const int32_t* starts=groups+e;const int32_t* entries=starts+e+1;
+    const int count=starts[group+1]-starts[group];
+    if(count<4)return; // smaller groups use exact grouped DP4A kernel
+    const int lane=threadIdx.x&31,warp=threadIdx.x>>5,g=lane>>2,tig=lane&3;
+    const int64_t nr=GU?f:h,nc=GU?h:f,rb=nc/256*B,ab=nc/32*36;
+    const int64_t row0=int64_t(blockIdx.x)*64+warp*16+g,row1=row0+8;
+    if(row0>=nr)return; // supported expert dimensions divisible by 256
+    const uint8_t* blob=raw+int64_t(groups[group])*stride+(GU?0:down_off);
+    const uint8_t* wr0=blob+row0*rb;const uint8_t* wr1=blob+row1*rb;
+    const uint8_t* ur0=GU?wr0+f*rb:nullptr;const uint8_t* ur1=GU?wr1+f*rb:nullptr;
+    for(int first=starts[group];first<starts[group+1];first+=8){
+        const int n=min(8,starts[group+1]-first);
+        const int ent=g<n?entries[first+g]:0;
+        const uint8_t* ax=x+int64_t(GU?ent/k:ent)*ab;
+        float sum[4]={},up[4]={};
+        for(int64_t b=0;b<nc/256;++b){
+            const uint8_t* w0=wr0+b*B;const uint8_t* w1=wr1+b*B;
+            const uint8_t* u0=GU?ur0+b*B:nullptr;const uint8_t* u1=GU?ur1+b*B:nullptr;
+            #pragma unroll
+            for(int sub=0;sub<8;++sub){
+                const uint8_t* a=ax+(b*8+sub)*36;
+                uint32_t bx0=g<n?bytes4(a+4+tig*4):0u;
+                uint32_t bx1=g<n?bytes4(a+4+16+tig*4):0u;
+                float dx=g<n?half_at(a):0.f;
+                float d0=__shfl_sync(0xffffffffu,dx,(2*tig)*4);
+                float d1=__shfl_sync(0xffffffffu,dx,(2*tig+1)*4);
+                int z[4]={};
+                expert_mma(z,group_code4<F>(w0,sub,tig*4,nullptr),group_code4<F>(w1,sub,tig*4,nullptr),
+                    group_code4<F>(w0,sub,16+tig*4,nullptr),group_code4<F>(w1,sub,16+tig*4,nullptr),bx0,bx1);
+                sum[0]+=native_group_scaled<F>(w0,sub,d0,z[0]);sum[1]+=native_group_scaled<F>(w0,sub,d1,z[1]);
+                sum[2]+=native_group_scaled<F>(w1,sub,d0,z[2]);sum[3]+=native_group_scaled<F>(w1,sub,d1,z[3]);
+                if constexpr(GU){
+                    int zz[4]={};
+                    expert_mma(zz,group_code4<F>(u0,sub,tig*4,nullptr),group_code4<F>(u1,sub,tig*4,nullptr),
+                        group_code4<F>(u0,sub,16+tig*4,nullptr),group_code4<F>(u1,sub,16+tig*4,nullptr),bx0,bx1);
+                    up[0]+=native_group_scaled<F>(u0,sub,d0,zz[0]);up[1]+=native_group_scaled<F>(u0,sub,d1,zz[1]);
+                    up[2]+=native_group_scaled<F>(u1,sub,d0,zz[2]);up[3]+=native_group_scaled<F>(u1,sub,d1,zz[3]);
+                }
+            }
+        }
+        #pragma unroll
+        for(int j=0;j<4;++j){
+            int col=2*tig+(j&1);
+            if(col<n){
+                int en=entries[first+col];int64_t row=j<2?row0:row1;
+                float v=sum[j];if constexpr(GU)v=(v/(1.f+expf(-v)))*up[j];
+                dst[int64_t(en)*nr+row]=v;
+            }
+        }
+    }
+}
 
 /* Strata native_gu_swiglu_kernel-inspired gate/up + SwiGLU + Q8_1.
  * 32 subwarps own 32 output rows. Stage their results in shared memory,
@@ -725,7 +812,7 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
     check(scores,dev,at::kFloat);check(plan,dev,at::kInt);check(mid,dev,at::kFloat);
     check(parts,dev,at::kFloat);check(out,dev,at::kFloat);check(xq,dev,at::kByte);check(hq,dev,at::kByte);
     TORCH_CHECK(gu_fmt>=0&&gu_fmt<=3&&down_fmt>=0&&down_fmt<=3&&(tile==1||tile==4),"Invalid packed formats or tile");
-    TORCH_CHECK((fused_subwarp==0||fused_subwarp==8||fused_subwarp==16||fused_subwarp==32)&&(!fused_subwarp||group32),"Fused quantization requires group32 and subwarp 8 or 16");
+    TORCH_CHECK((fused_subwarp==0||fused_subwarp==8||fused_subwarp==16||fused_subwarp==32||fused_subwarp==64||fused_subwarp==128)&&(!fused_subwarp||group32),"Fused quantization requires group32 and subwarp 8 or 16");
     TORCH_CHECK(raw.dim()==2&&x.dim()==2&&ids.dim()==2&&scores.dim()==2&&plan.dim()==1&&mid.dim()==3&&parts.dim()==3&&out.dim()==2,
                 "Invalid routed dimensions");
     const int64_t e=raw.size(0),t=x.size(0),h=x.size(1),k=ids.size(1),f=mid.size(2);
@@ -768,7 +855,27 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
     #define WRUN(TILE) if(gu_fmt==0) {WGU(0,144,TILE);} else if(gu_fmt==1) {WGU(1,136,TILE);} else if(gu_fmt==2) {WGU(2,110,TILE);} else {WGU(3,144,TILE);} \
         C10_CUDA_KERNEL_LAUNCH_CHECK(); \
         if(down_fmt==0) {DOWN(0,144,TILE,true);} else if(down_fmt==1) {DOWN(1,136,TILE,true);} else if(down_fmt==2) {DOWN(2,110,TILE,true);} else {DOWN(3,144,TILE,true);}
-    if(fused_subwarp==32) {if(tile==1) {WRUN(1)} else {WRUN(4)}}
+    if(fused_subwarp>=64){
+        // 64: native Q81 integer-scale DP4A; 128: same small-group path
+        // plus INT8 tensor-core groups. Other formats retain old path.
+        TORCH_CHECK((gu_fmt==1||gu_fmt==3)&&(down_fmt==1||down_fmt==3),"Native Q81 supports IQ4_XS/Q4_0");
+        #define NATIVE_GU(F,B,SM) grouped_q81<F,B,4,true,true,true,SM><<<ggrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off)
+        #define NATIVE_DN(F,B,SM) grouped_q81<F,B,4,false,true,true,SM><<<dgrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),hq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off)
+        #define MMA_GU(F,B) grouped_i8_mma<F,B,true><<<dim3(f/64,cap),128,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off)
+        #define MMA_DN(F,B) grouped_i8_mma<F,B,false><<<dim3(h/64,cap),128,0,stream>>>(raw.data_ptr<uint8_t>(),hq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off)
+        if(fused_subwarp==128){
+            if(gu_fmt==1){NATIVE_GU(1,136,true);MMA_GU(1,136);}else{NATIVE_GU(3,144,true);MMA_GU(3,144);}
+        }else{if(gu_fmt==1){NATIVE_GU(1,136,false);}else{NATIVE_GU(3,144,false);}}
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        launch_q81(mid.data_ptr<float>(),hq.data_ptr<uint8_t>(),t*k,f,ids.data_ptr<int64_t>(),int(e),stream);
+        if(fused_subwarp==128){
+            if(down_fmt==1){NATIVE_DN(1,136,true);MMA_DN(1,136);}else{NATIVE_DN(3,144,true);MMA_DN(3,144);}
+        }else{if(down_fmt==1){NATIVE_DN(1,136,false);}else{NATIVE_DN(3,144,false);}}
+        #undef NATIVE_GU
+        #undef NATIVE_DN
+        #undef MMA_GU
+        #undef MMA_DN
+    }else if(fused_subwarp==32) {if(tile==1) {WRUN(1)} else {WRUN(4)}}
     else if(fused_subwarp==8) {if(tile==1) {FRUN(1,8)} else {FRUN(4,8)}}
     else if(fused_subwarp==16) {if(tile==1) {FRUN(1,16)} else {FRUN(4,16)}}
     else if(group32) {if(tile==1) {RUN(1,true)} else {RUN(4,true)}}

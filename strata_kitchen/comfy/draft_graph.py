@@ -68,7 +68,7 @@ class DraftGraph(TargetGraphs):
                     for slab,raw in zip((m.blocks[-1],m.head),self.raw)]
         if self.dense_cap:
             pool.k[pool.length:self.dense_cap].zero_();pool.v[pool.length:self.dense_cap].zero_()
-        if self.screen is None and getattr(m,'bitplane_head',False):
+        if self.screen is None and getattr(m,'bitplane_head',False) and m.mode=='fp32':
             from .vhead import HeadScreen
             self.screen=HeadScreen(self.views[-1])
 

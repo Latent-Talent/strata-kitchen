@@ -22,6 +22,9 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
     # the qualified FP32 scoring contract. Enable for a deliberate comparison.
     import os
     model.tensorcore_qsa=os.environ.get('STRATA_QSA_TF32','0')=='1'
+    native_mode=os.environ.get('STRATA_NATIVE_MODE','fp32')
+    if native_mode not in ('fp32','strata_q81','strata_i8'):raise ValueError('Invalid STRATA_NATIVE_MODE')
+    model.mode=native_mode
     model.replay_gdn=True
     model.indexed_cuda=True
     model.qsa_query_tile=32
@@ -30,6 +33,8 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
     report["autonomous"]={"profile":profile,"cases":[],"selected_target":"runtime_hc_reuse+fp16_kv+native_radix_qsa+gdn_device_commit+strata_router_bf16+target_verify_graph+device_draft_refresh_chain+short_dense_graph+strata_bitplane_fp32"}
     summary=report["autonomous"]
     summary['tensorcore_qsa']=model.tensorcore_qsa
+    summary['activation_mode']=native_mode
+    if native_mode!='fp32':summary['selected_target']+=('+'+native_mode)
     if model.tensorcore_qsa:summary['selected_target']+='+strata_tf32_qsa'
     rendered,ids=encode_chat(tokenizer,prompt)
     tasks=[(prompt,rendered,ids,min(max_new,128),stops)]

@@ -89,7 +89,7 @@ class TargetGraphs:
         if self.dense_cap:
             for pool in gs.kv_pools.values():
                 pool.k[pool.length:self.dense_cap].zero_();pool.v[pool.length:self.dense_cap].zero_()
-        if self.screen is None and getattr(m,'bitplane_head',False):
+        if self.screen is None and getattr(m,'bitplane_head',False) and m.mode=='fp32':
             from .vhead import HeadScreen
             self.screen=HeadScreen(self.views[-1])
 

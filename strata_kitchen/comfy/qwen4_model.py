@@ -170,7 +170,7 @@ class SlabView:
         # Actual checkpoint timings: Q8_1 wins vocabulary head and larger
         # multi-token matrices; avoid extra quant launch on small decode mats.
         q=None
-        if self.mode=="all_q81" or (self.mode in ("fast","group32","fused8","fused16") and (e.shape[1]>=65536 or (len(a)>=4 and e.size>=8*MIB))):
+        if self.mode in ("all_q81","strata_q81","strata_i8") or (self.mode in ("fast","group32","fused8","fused16") and (e.shape[1]>=65536 or (len(a)>=4 and e.size>=8*MIB))):
             q=self.activation_codes(x,a)
         if self.tensorcore_q8 and e.fmt=="Q8_0" and q is not None and 8<=len(a)<=512 and e.shape[1]<65536:
             torch.ops.strata_kitchen.dense_q8_tc_out(raw,q,out)
@@ -202,6 +202,8 @@ class SlabView:
             plan,mid,parts,out,xq,hq=buffers
             sub={"group32":0,"fused8":8,"fused16":16}.get(self.mode,(8 if spec.gate_up_format=="Q4_0" else 16) if t==1 else 0)
             if self.native_verify_moe and 2<=t<=16:sub=32
+            if self.mode in ('strata_q81','strata_i8') and spec.gate_up_format in ('IQ4_XS','Q4_0') and spec.down_format in ('IQ4_XS','Q4_0'):
+                sub=128 if self.mode=='strata_i8' else 64
             q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq,group32=True,fused_subwarp=sub)
         return out
 
@@ -573,7 +575,7 @@ class Qwen4TextModel(torch.nn.Module):
                 if bias is not None or raw.device!=h.device:raise RuntimeError("Invalid shared output lease")
                 v=SlabView(self.head,raw,self.mode,self.dense_tile);out=v.linear("output.weight",x);del v,raw
         return out
-    def forward(self,tokens,state,check=lambda:None,all_logits=False,on_layer=None):
+    def forward(self,tokens,state,check=lambda:None,all_logits=False,on_layer=None,skip_logits=False):
         if not state.valid or not tokens or len(tokens)>self.max_batch or state.position+len(tokens)>self.max_context or any(t<0 or t>=self.vocab for t in tokens):raise ValueError("Invalid request or short-context limit")
         # Invalidate until the whole operation commits; never reuse state on failure.
         state.valid=False
@@ -589,7 +591,7 @@ class Qwen4TextModel(torch.nn.Module):
             except Exception as exc:raise RuntimeError(f"Base layer {i}: {exc}") from exc
             if on_layer is not None:on_layer(i,h)
         self._mark("head_begin")
-        logits=self.logits(h if all_logits else h[-1:])
+        logits=None if skip_logits else self.logits(h if all_logits else h[-1:])
         self._mark("head_done")
         state.position+=len(tokens);state.tokens=(state.tokens+list(tokens))[-self.ple_hash.ngram+1:]
         state.valid=True

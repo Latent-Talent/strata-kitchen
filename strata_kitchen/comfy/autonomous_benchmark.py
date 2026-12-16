@@ -127,7 +127,7 @@ def prefill_sequence(model,ids,state,check,chunk=256,retain_hidden=True):
     chunks=[];y=None;h=None
     cap=min(chunk,model.max_batch)
     for lo in range(0,len(ids),cap):
-        y,h=model(ids[lo:lo+cap],state,check)
+        y,h=model(ids[lo:lo+cap],state,check,skip_logits=(lo+cap<len(ids)))
         if retain_hidden:chunks.append(h)
     return y,torch.cat(chunks,0) if retain_hidden else h
 
