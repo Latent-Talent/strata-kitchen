@@ -46,12 +46,17 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
         if len(t)+budget>model.max_context:raise ValueError("Context limit exceeded")
         item={"prompt":text,"rendered_prompt":r,"prompt_ids":t,"prompt_tokens":len(t),"requested_output":budget,"runs":[]}
         report["prompt_benchmarks"].append(item)
-        for kind in ("greedy","mtp_4_same"):
+        for kind in ("greedy","greedy_graph","mtp_4_same"):
             check()
             torch.cuda.reset_peak_memory_stats(model.compute_device)
             case={"name":kind,"status":"running"};summary["cases"].append(case);save()
             try:
                 if kind=="greedy":data=greedy(model,t,eos,budget,check);ref=data
+                elif kind=="greedy_graph":
+                    from .graph_greedy import generate_graph_greedy
+                    data=generate_graph_greedy(model,t,eos,budget,check)
+                    data["same_as_greedy"]=same_output(ref,data)
+                    if not data["same_as_greedy"]:raise QualificationFailure("Graph greedy differs from eager reference")
                 else:
                     data=generate_window(model,t,eos,budget,check,4,"prefix",prefill_chunk=512)
                     data["same_as_greedy"]=same_output(ref,data)

@@ -222,7 +222,7 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
                 if use_graph:
                     if graph is None:
                         from .graph_runtime import TargetGraphs
-                        graph=TargetGraphs(model,target,5,dense_cap=dense_cap,screen=draft_graph.screen if draft_graph is not None else None)
+                        graph=TargetGraphs(model,target,5,dense_cap=dense_cap,screen=draft_graph.screen if draft_graph is not None else None,embedding_table=draft_graph.table if draft_graph is not None else None)
                         graph.__enter__()
                     argmax,graph_keep,vh=graph.run(window)
                     saved=vy=None

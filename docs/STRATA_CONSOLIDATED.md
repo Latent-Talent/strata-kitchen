@@ -10,10 +10,11 @@ and norms, plus the existing packed embedding upload. GPU memory guard
 still applies. Short-context fixed causal SDPA buckets now support target,
 draft refresh and draft-chain capture, without selecting sparse groups
 below the model budget. Long-context graph semantics unchanged.
-The current benchmark remains an independent eager greedy reference
-against captured MTP on short and long prompts. No policy matrix.
+The integration keeps independent eager greedy references and qualifies
+both captured greedy and MTP on short and long prompts. Six runs, one
+profile, no policy matrix.
 Not a complete Strata port: SM120 FWHT MoE and head paths are incompatible
-with this GGUF/SM89 layout; QSA warp scoring retained by default; CPU PLE
+with this GGUF/SM89 layout; QSA warp scoring retained by default; CPU PLE row
 lookup and host round orchestration remain. CUDA compile, actual
 accuracy and memory/performance need RTX4090 validation.
 
@@ -28,3 +29,12 @@ The native_qsa_score.cu TF32 MMA tile has also been ported to the
 position-driven selector, with explicit TF32 rounding and one output
 per complete group. It is opt-in via STRATA_QSA_TF32=1 because it
 changes score ordering near ties. Default integration uses FP32.
+
+## PLE boundary and greedy graph
+Target verification now transfers only packed PLE rows and performs their
+IQ4_NL dequantization on GPU. CPU hash and physical row gathering remain.
+When a draft graph is available, target uses the same packed token table
+instead of doing a second host embedding lookup. Target graph reuses
+request-local expert workspace. Width-one greedy capture uses the same
+graph and commit machinery, with exact independent eager token comparison.
+No full GPU loop: host PLE gathering still requires token IDs.

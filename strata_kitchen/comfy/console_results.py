@@ -13,7 +13,7 @@ def best_results(report):
             eligible=[]
             for run in runs:
                 kind=str(run.get("kind","")).lower()
-                if group=="greedy" and "greedy" not in kind:continue
+                if group=="greedy" and ("greedy" not in kind or ("graph" in kind and run.get("same_as_greedy") is not True)):continue
                 if group=="mtp" and ("mtp" not in kind or run.get("same_as_greedy") is not True):continue
                 rate=run.get("decode_tokens_per_second")
                 if isinstance(rate,(float,int)) and math.isfinite(rate) and rate>0:

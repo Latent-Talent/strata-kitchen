@@ -15,7 +15,7 @@ from .qsa import sparse_attention
 log=logging.getLogger(__name__)
 
 class TargetGraphs:
-    def __init__(self,model,state,width,dense_cap=0,screen=None):
+    def __init__(self,model,state,width,dense_cap=0,screen=None,embedding_table=None):
         self.m=model;self.state=state;self.width=width
         self.stack=ExitStack();self.raw=[];self.graph=None
         self.closed=False;self.runs=0;self.captures=0
@@ -25,6 +25,7 @@ class TargetGraphs:
         self.origin=0
         self.dense_cap=dense_cap
         self.screen=screen
+        self.embedding_table=embedding_table
         self.prev=None
         self.views=[]
         self.graph_state=None
@@ -55,7 +56,11 @@ class TargetGraphs:
         st=self.state;m=self.m;n=self.width
         self.pos=torch.empty((),device=self.dev,dtype=torch.long)
         self.emb=torch.empty(n,m.h,device=self.dev)
-        self.ple=torch.empty_like(self.emb)
+        self.token_ids=torch.empty(n,device=self.dev,dtype=torch.long)
+        # Transfer packed PLE rows and dequantize inside the graph.
+        self.ple_raw=torch.empty(n*m.ple_hash.heads,m.table.row_bytes,device=self.dev,dtype=torch.uint8)
+        from ..packed_tables import IQ4_VALUES
+        self.iq4=torch.tensor(IQ4_VALUES,device=self.dev,dtype=torch.float32)
         self.steps=torch.arange(n,device=self.dev,dtype=torch.long)
         self.slots=torch.arange(m.max_context,device=self.dev,dtype=torch.long)
         self.groups=torch.arange(m.max_context//4,device=self.dev,dtype=torch.long)
@@ -78,7 +83,7 @@ class TargetGraphs:
         self.graph_state=gs
         # Persistent pointers in capture: dynamic logical lengths live only
         # in pos/keep; no host metadata is consulted by captured kernels.
-        self.views=[SlabView(slab,raw,m.mode,m.dense_tile,m.runtime_optimized,None)
+        self.views=[SlabView(slab,raw,m.mode,m.dense_tile,m.runtime_optimized,gs if m.reuse_workspace else None)
                     for slab,raw in zip(list(m.blocks[:-1])+[m.head],self.raw)]
         self.output=None
         if self.dense_cap:
@@ -137,19 +142,32 @@ class TargetGraphs:
         torch.ops.strata_kitchen.qsa_indexed_out(q.contiguous(),pool.k,pool.v,ids,valid,tmp,out,m.attn_scale or dim**-0.5)
         return v.linear("attn_output.weight",(out*gate.sigmoid()).flatten(1))
 
+    def _decode_rows(self,raw,fmt):
+        rb=34 if fmt=="Q8_0" else 18
+        b=raw.reshape(raw.shape[0],-1,rb)
+        d=b[...,:2].contiguous().view(torch.float16).float()
+        if fmt=="Q8_0":q=b[...,2:].contiguous().view(torch.int8).float()
+        else:
+            q=b[...,2:]
+            q=torch.cat((q&15,q>>4),dim=-1)
+            q=q.float()-8 if fmt=="Q4_0" else self.iq4[q.long()]
+        return (d*q).reshape(raw.shape[0],-1)
+
     def _body(self):
         m=self.m;gs=self.graph_state;t=self.width
         # All intermediate trace tensors belong to this capture. Reset
         # Python dictionaries only when constructing the graph, never replay.
         old_conv=dict(gs.conv);old_ple=dict(gs.ple_conv)
         gs.trace={"delta":{},"conv":{},"ple_conv":{}}
-        h=self.emb[:,None,:].expand(-1,m.hc,-1).contiguous()
+        e=self.emb if self.embedding_table is None else self._decode_rows(self.embedding_table.index_select(0,self.token_ids),m.embedding.format)
+        ple=self._decode_rows(self.ple_raw,m.table.format).reshape(t,m.h)
+        h=e[:,None,:].expand(-1,m.hc,-1).contiguous()
         positions=self.pos+self.steps
         rope=rope_factors(positions,m.nrot,m.rope_base,m.rope_factor)
         for i,v in enumerate(self.views[:-1]):
             v._q81_source=v._q81_codes=None
             v.native_bf16=m.strata_router
-            if i==m.ple_layer:h=m.ple(v,h,self.ple,gs,i)
+            if i==m.ple_layer:h=m.ple(v,h,ple,gs,i)
             x,inj=m.mix(v,h,"hc_attn")
             y=m.recurrent(v,x,gs,i) if "attn_qkv_gate.weight" in v.slab.entries else self._attention(v,x,gs,i,positions,rope)
             h=m.combine(h,y,inj)
@@ -183,14 +201,17 @@ class TargetGraphs:
         if self.closed or len(window)!=self.width:raise RuntimeError("Invalid graph window")
         m=self.m;st=self.state
         # CPU tables intentionally outside capture, as Strata's PLE split.
-        e=m.embed(window);p=m.ple_embed(window,st.tokens)
+        e=m.embed(window) if self.embedding_table is None else None
+        p=m.table.gather(m.ple_hash.indices(window,st.tokens).reshape(-1))
         self.stream.wait_stream(self.caller)
         with torch.cuda.stream(self.stream):
             if self.graph_state is None:
                 self._init()
                 self.group_steps=torch.arange((self.width+6)//4,device=self.dev,dtype=torch.long)
                 self.group_cols=torch.arange(4,device=self.dev,dtype=torch.long)
-            self.pos.fill_(st.position);self.emb.copy_(e);self.ple.copy_(p)
+            self.pos.fill_(st.position);self.ple_raw.copy_(p)
+            if e is not None:self.emb.copy_(e)
+            else:self.token_ids.copy_(torch.tensor(window,device=self.dev,dtype=torch.long))
             self.expected.copy_(torch.tensor(window[1:],device=self.dev,dtype=torch.long))
             if self.graph is None and self.runs==0:
                 self._body() # warmup also executes the first real round
@@ -232,7 +253,7 @@ class TargetGraphs:
             # unpinning native model storage. No graph survives a request.
             if self.graph is not None:self.graph.reset()
             self.graph=None;self.output=None;self.views.clear()
-            self.graph_state=None;self.raw.clear();self.screen=None
+            self.graph_state=None;self.raw.clear();self.screen=None;self.embedding_table=None
             self.stack.close()
             self.caller.synchronize()
 
