@@ -22,7 +22,8 @@ class HeadScreen:
 
     def select(self,view,x):
         x=x.float().contiguous();n=len(x);dev=x.device
-        if view.mode!="fp32" or n>16:
+        quantized=view.mode in ("strata_q81","strata_i8")
+        if (view.mode!="fp32" and not quantized) or n>16:
             y=view.linear("output.weight",x);v,i=y.max(-1)
             return torch.where(torch.isfinite(v),i,-1)
         q=torch.empty(n,self.cols//32*36,device=dev,dtype=torch.uint8)
@@ -30,17 +31,19 @@ class HeadScreen:
         b=q.reshape(n,-1,36)
         dx=b[...,:2].contiguous().view(torch.float16).float()
         xq=(dx*b[...,4:].contiguous().view(torch.int8).float()).reshape_as(x)
+        # In Q81 mode screen and exact refinement both consume the same codes.
         err=(x-xq).reshape(n,8,-1).square().sum(-1).sqrt().contiguous()
+        if quantized:err=torch.where(torch.isfinite(err),torch.zeros_like(err),err)
         f=lambda *shape:torch.empty(shape,device=dev,dtype=torch.float32)
         l=lambda:torch.empty(n,device=dev,dtype=torch.long)
         out=l()
         torch.ops.strata_kitchen.vhead_argmax_out(self.raw(view),x,q,self.hi,self.scale,self.rho,self.wn,err,
-            f(n),f(n,8),f(n,self.cols//32),torch.empty(n,device=dev,dtype=torch.int32),f(n,self.rows//16),l(),l(),out)
+            f(n),f(n,8),f(n,self.cols//32),torch.empty(n,device=dev,dtype=torch.int32),f(n,self.rows//16),l(),l(),out,quantized)
         # First real warmup per width verifies against the existing FP32 path.
         # Never read back during capture; each graph warms eagerly first.
         if n not in self.checked and not torch.cuda.is_current_stream_capturing():
             v,i=view.linear("output.weight",x).max(-1)
             ref=torch.where(torch.isfinite(v),i,-1)
-            if not torch.equal(out,ref):raise RuntimeError("Bitplane head differs from FP32 projection")
+            if not torch.equal(out,ref):raise RuntimeError("Bitplane head differs from matched full projection")
             self.checked.add(n)
         return out

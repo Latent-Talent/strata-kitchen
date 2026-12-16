@@ -484,16 +484,47 @@ __device__ float exact_fp32(const uint8_t* raw,const float* x,int row,int cols,i
     for(int o=16;o;o>>=1)val+=__shfl_down_sync(0xffffffffu,val,o);
     return val;
 }
-__global__ void seed_fp32(const uint8_t* raw,const float* x,int cols,int rows,const unsigned long long* seed,int32_t* lo,unsigned long long* best){
+__device__ __forceinline__ float exact_dot_q8_0_warp(const uint8_t* __restrict__ raw_w, int row,
+                                                     const Q81Block* __restrict__ xt, int nb32, int lane) {
+    const uint8_t* rsrc = raw_w + (size_t) row * (size_t) nb32 * 34u;
+    float sum = 0.0f;
+    for (int b = lane; b < nb32; b += 32) {
+        const uint8_t* blk = rsrc + (size_t) b * 34u;
+        const float dw = __half2float(__ushort_as_half((uint16_t) blk[0] | ((uint16_t) blk[1] << 8)));
+        const float dx = __low2float(xt[b].ds);
+        const int* x4 = reinterpret_cast<const int*>(xt[b].qs);
+        int dot = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint8_t* p = blk + 2 + j * 4;
+            const int wv = (int) ((uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24));
+            dot = __dp4a(wv, x4[j], dot);
+        }
+        sum = fmaf(dw * dx, (float) dot, sum);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+    return sum;
+}
+
+
+template<bool Q81>
+__device__ __forceinline__ float exact_head_dot(const uint8_t* raw,const float* x,const Q81Block* q,int t,int row,int cols,int lane){
+    if constexpr(Q81)return exact_dot_q8_0_warp(raw,row,q+int64_t(t)*(cols/32),cols/32,lane);
+    else return exact_fp32(raw,x+int64_t(t)*cols,row,cols,lane);
+}
+template<bool Q81>
+__global__ void seed_fp32(const uint8_t* raw,const float* x,const Q81Block* q,int cols,int rows,const unsigned long long* seed,int32_t* lo,unsigned long long* best){
     int t=blockIdx.x,lane=threadIdx.x;
     unsigned long long pk=seed[t];
     if(!pk)return;
     int row=int(0xffffffffu-uint32_t(pk));
     if(row<0||row>=rows)return;
-    float v=exact_fp32(raw,x+t*cols,row,cols,lane);
+    float v=exact_head_dot<Q81>(raw,x,q,t,row,cols,lane);
     if(lane==0&&isfinite(v)){atomic_max_float(lo+t,v);atomicMax(best+t,pack_val_row(v,row));}
 }
-__global__ void refine_fp32(const uint8_t* raw,const float* x,int cols,int rows,const int32_t* lo,const float* hi,unsigned long long* best){
+template<bool Q81>
+__global__ void refine_fp32(const uint8_t* raw,const float* x,const Q81Block* q,int cols,int rows,const int32_t* lo,const float* hi,unsigned long long* best){
     int t=blockIdx.y,lane=threadIdx.x&31,warp=threadIdx.x>>5;
     int nt=rows/16;
     float bound=ordered_to_float(lo[t]);
@@ -502,7 +533,7 @@ __global__ void refine_fp32(const uint8_t* raw,const float* x,int cols,int rows,
         if(hi[t*nt+tile]<bound)continue;
         for(int j=0;j<16;++j){
             int row=tile*16+j;
-            float v=exact_fp32(raw,x+t*cols,row,cols,lane);
+            float v=exact_head_dot<Q81>(raw,x,q,t,row,cols,lane);
             if(lane==0&&isfinite(v)){auto p=pack_val_row(v,row);local=p>local?p:local;}
         }
     }
@@ -527,7 +558,7 @@ void repack(const at::Tensor& raw,at::Tensor hi,at::Tensor scale,at::Tensor rho,
     repack_q8_0_tiled_kernel<<<(rows/16+7)/8,256,0,st>>>(raw.data_ptr<uint8_t>(),reinterpret_cast<uint2*>(hi.data_ptr<uint8_t>()),reinterpret_cast<uint16_t*>(scale.data_ptr<int16_t>()),reinterpret_cast<uint16_t*>(rho.data_ptr<int16_t>()),reinterpret_cast<uint16_t*>(wn.data_ptr<int16_t>()),int(nb*32),int(rows));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-void argmax(const at::Tensor& raw,const at::Tensor& x,const at::Tensor& q,const at::Tensor& hi,const at::Tensor& scale,const at::Tensor& rho,const at::Tensor& wn,const at::Tensor& err,at::Tensor norm,at::Tensor norms,at::Tensor sums,at::Tensor lo,at::Tensor tile,at::Tensor seed,at::Tensor best,at::Tensor out){
+void argmax(const at::Tensor& raw,const at::Tensor& x,const at::Tensor& q,const at::Tensor& hi,const at::Tensor& scale,const at::Tensor& rho,const at::Tensor& wn,const at::Tensor& err,at::Tensor norm,at::Tensor norms,at::Tensor sums,at::Tensor lo,at::Tensor tile,at::Tensor seed,at::Tensor best,at::Tensor out,bool quantized){
     TORCH_CHECK(raw.dim()==2&&x.dim()==2&&raw.size(0)%64==0&&raw.size(0)>0&&x.size(1)>0&&x.size(1)%256==0&&raw.size(1)==x.size(1)/32*34&&x.size(0)>=1&&x.size(0)<=16,"Invalid bitplane geometry");
     int rows=raw.size(0),cols=x.size(1),n=x.size(0),nb=cols/32,nt=rows/16;
     auto dev=raw.device();
@@ -541,14 +572,16 @@ void argmax(const at::Tensor& raw,const at::Tensor& x,const at::Tensor& q,const 
     #define SCREEN(N) vhead_stage1_tc_kernel<0,N><<<nt/4,128,0,st>>>(reinterpret_cast<const uint2*>(hi.data_ptr<uint8_t>()),reinterpret_cast<const uint16_t*>(scale.data_ptr<int16_t>()),nullptr,reinterpret_cast<const uint16_t*>(rho.data_ptr<int16_t>()),xq,norms.data_ptr<float>(),sums.data_ptr<float>(),reinterpret_cast<const uint16_t*>(wn.data_ptr<int16_t>()),err.data_ptr<float>(),cols,rows,n,lo.data_ptr<int32_t>(),tile.data_ptr<float>(),sd)
     if(n<=8){SCREEN(1);}else{SCREEN(2);}
     #undef SCREEN
-    seed_fp32<<<n,32,0,st>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),cols,rows,sd,lo.data_ptr<int32_t>(),bd);
-    refine_fp32<<<dim3(32,n),128,0,st>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),cols,rows,lo.data_ptr<int32_t>(),tile.data_ptr<float>(),bd);
+    #define EXACT(Q) seed_fp32<Q><<<n,32,0,st>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),xq,cols,rows,sd,lo.data_ptr<int32_t>(),bd); \
+    refine_fp32<Q><<<dim3(32,n),128,0,st>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),xq,cols,rows,lo.data_ptr<int32_t>(),tile.data_ptr<float>(),bd)
+    if(quantized){EXACT(true);}else{EXACT(false);}
+    #undef EXACT
     extract_fp32<<<1,32,0,st>>>(bd,norm.data_ptr<float>(),err.data_ptr<float>(),out.data_ptr<int64_t>(),n);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }
 TORCH_LIBRARY_FRAGMENT(strata_kitchen,m){
 m.def("vhead_repack_out(Tensor raw, Tensor(a!) hi, Tensor(b!) scale, Tensor(c!) rho, Tensor(d!) wn) -> ()");
-m.def("vhead_argmax_out(Tensor raw, Tensor x, Tensor q, Tensor hi, Tensor scale, Tensor rho, Tensor wn, Tensor err, Tensor(a!) norm, Tensor(b!) norms, Tensor(c!) sums, Tensor(d!) lo, Tensor(e!) tile, Tensor(f!) seed, Tensor(g!) best, Tensor(h!) out) -> ()");
+m.def("vhead_argmax_out(Tensor raw, Tensor x, Tensor q, Tensor hi, Tensor scale, Tensor rho, Tensor wn, Tensor err, Tensor(a!) norm, Tensor(b!) norms, Tensor(c!) sums, Tensor(d!) lo, Tensor(e!) tile, Tensor(f!) seed, Tensor(g!) best, Tensor(h!) out, bool quantized=False) -> ()");
 }
 TORCH_LIBRARY_IMPL(strata_kitchen,CUDA,m){m.impl("vhead_repack_out",&repack);m.impl("vhead_argmax_out",&argmax);}
