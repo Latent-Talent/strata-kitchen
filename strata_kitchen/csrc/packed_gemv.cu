@@ -9,6 +9,7 @@
 #include <torch/library.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <mma.h>
 #include <algorithm>
 #include <cstdint>
 
@@ -811,6 +812,66 @@ __global__ void dense32_tiled_kernel(const uint8_t* raw,const float* x,const uin
     }
 }
 
+// Ada-compatible tensor-core projection for Q8_0 x Q8_1.
+// One warp computes a 16x16 tile; each K32 group has independent scales.
+// Codes are exact in FP16 and integer dot sums are exact in FP32.
+// No expanded weight matrix, and no scratch outside the CTA.
+__global__ void dense_q8_tc(const uint8_t* raw,const uint8_t* q,float* out,
+                             int rows,int cols,int tokens) {
+    using namespace nvcuda;
+    const int lane=threadIdx.x, r0=blockIdx.x*16,t0=blockIdx.y*16;
+    const int ng=cols/32;
+    __shared__ __align__(32) half aw[16*32], ax[16*32];
+    __shared__ __align__(32) float dots[16*16], scales_w[16],scales_x[16];
+    float acc[8]={};
+    for(int g=0;g<ng;++g){
+        for(int i=lane;i<16*32;i+=32){
+            int r=i/32,c=i%32;
+            const uint8_t* w=r0+r<rows?raw+(int64_t(r0+r)*ng+g)*34:nullptr;
+            const uint8_t* x=t0+r<tokens?q+(int64_t(t0+r)*ng+g)*36:nullptr;
+            aw[i]=__int2half_rn(w?int(int8_t(w[c+2])):0);
+            ax[i]=__int2half_rn(x?int(int8_t(x[c+4])):0);
+        }
+        if(lane<16){
+            scales_w[lane]=r0+lane<rows?half_at(raw+(int64_t(r0+lane)*ng+g)*34):0.f;
+            scales_x[lane]=t0+lane<tokens?half_at(q+(int64_t(t0+lane)*ng+g)*36):0.f;
+        }
+        __syncwarp();
+        wmma::fragment<wmma::matrix_a,16,16,16,half,wmma::row_major> a;
+        wmma::fragment<wmma::matrix_b,16,16,16,half,wmma::col_major> b;
+        wmma::fragment<wmma::accumulator,16,16,16,float> c;
+        wmma::fill_fragment(c,0.f);
+        #pragma unroll
+        for(int k=0;k<32;k+=16){
+            wmma::load_matrix_sync(a,aw+k,32);
+            wmma::load_matrix_sync(b,ax+k,32);
+            wmma::mma_sync(c,a,b,c);
+        }
+        wmma::store_matrix_sync(dots,c,16,wmma::mem_row_major);
+        __syncwarp();
+        #pragma unroll
+        for(int j=0;j<8;++j){
+            int i=lane+j*32;
+            acc[j]+=dots[i]*scales_w[i/16]*scales_x[i%16];
+        }
+        __syncwarp();
+    }
+    #pragma unroll
+    for(int j=0;j<8;++j){
+        int i=lane+j*32,r=r0+i/16,t=t0+i%16;
+        if(r<rows&&t<tokens)out[int64_t(t)*rows+r]=acc[j];
+    }
+}
+void dense_q8_tc_cuda(const at::Tensor& raw,const at::Tensor& q,at::Tensor out) {
+    auto dev=raw.device();check(raw,dev,at::kByte);check(q,dev,at::kByte);check(out,dev,at::kFloat);
+    TORCH_CHECK(raw.dim()==2&&q.dim()==2&&out.dim()==2&&raw.size(1)%34==0&&q.size(1)%36==0&&raw.size(1)/34==q.size(1)/36&&raw.size(0)>0&&q.size(0)>=2&&q.size(0)<=512&&out.size(0)==q.size(0)&&out.size(1)==raw.size(0),"Invalid Q8 tensor-core geometry");
+    TORCH_CHECK(!overlaps(out,raw)&&!overlaps(out,q),"Q8 tensor-core output overlap");
+    c10::cuda::CUDAGuard guard(dev);
+    auto stream=c10::cuda::getCurrentCUDAStream(raw.get_device());
+    dense_q8_tc<<<dim3((raw.size(0)+15)/16,(q.size(0)+15)/16),32,0,stream.stream()>>>(raw.data_ptr<uint8_t>(),q.data_ptr<uint8_t>(),out.data_ptr<float>(),int(raw.size(0)),int(raw.size(1)/34*32),int(q.size(0)));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void dense32_out_cuda(const at::Tensor& raw,const at::Tensor& x,at::Tensor out,
                       const c10::optional<at::Tensor>& q,int64_t fmt,int64_t tile) {
     const auto dev=raw.device();
@@ -843,6 +904,7 @@ void dense32_out_cuda(const at::Tensor& raw,const at::Tensor& x,at::Tensor out,
 
 }
 TORCH_LIBRARY_FRAGMENT(strata_kitchen,m) {
+    m.def("dense_q8_tc_out(Tensor raw, Tensor q, Tensor(a!) out) -> ()");
     m.def("dense32_out(Tensor raw, Tensor x, Tensor(a!) out, Tensor? q, int fmt, int tile=1) -> ()");
     m.def("packed_gemv_out(Tensor raw, Tensor x, Tensor(a!) out, int format) -> ()");
     m.def("q81_out(Tensor x, Tensor(a!) q) -> ()");
@@ -851,6 +913,7 @@ TORCH_LIBRARY_FRAGMENT(strata_kitchen,m) {
 }
 TORCH_LIBRARY_IMPL(strata_kitchen,CUDA,m) {
     m.impl("packed_gemv_out",&packed_gemv_out_cuda);
+    m.impl("dense_q8_tc_out",&dense_q8_tc_cuda);
     m.impl("dense32_out",&dense32_out_cuda);
     m.impl("packed_grouped_moe_out",&packed_grouped_moe_out_cuda);
     m.impl("q81_out",&q81_out_cuda);

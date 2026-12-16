@@ -7,17 +7,18 @@ import torch
 
 def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,include_fast,temperature,
                     check,save,report,snapshot,profile="native_integration",guard=lambda:None):
-    if not all(extension_available(op) for op in ("qsa_indexed_out","qsa_select_out","gdn_verify_out","gdn_commit_dev","strata_route_out","strata_bf16_out")):
+    if not all(extension_available(op) for op in ("qsa_indexed_out","qsa_select_out","gdn_verify_out","gdn_commit_dev","strata_route_out","strata_bf16_out","dense_q8_tc_out")):
         raise RuntimeError("Rebuild extension for indexed QSA and restart")
     policy(model,"runtime_hc_reuse")
     model.pool_kv=True
     model.strata_router=True
+    model.tensorcore_q8=True
     model.replay_gdn=True
     model.indexed_cuda=True
     model.qsa_query_tile=32
     model.attention_mode="gqa"
     report["prompt_benchmarks"]=[]
-    report["autonomous"]={"profile":profile,"cases":[],"selected_target":"runtime_hc_reuse+fp16_kv+native_radix_qsa+gdn_device_commit+strata_router_bf16"}
+    report["autonomous"]={"profile":profile,"cases":[],"selected_target":"runtime_hc_reuse+fp16_kv+native_radix_qsa+gdn_device_commit+strata_router_bf16+q8_tc_prefill"}
     summary=report["autonomous"]
     rendered,ids=encode_chat(tokenizer,prompt)
     tasks=[(prompt,rendered,ids,min(max_new,128),stops)]
