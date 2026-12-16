@@ -22,8 +22,12 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
     # the qualified FP32 scoring contract. Enable for a deliberate comparison.
     import os
     model.tensorcore_qsa=os.environ.get('STRATA_QSA_TF32','0')=='1'
-    native_mode=os.environ.get('STRATA_NATIVE_MODE','fp32')
-    if native_mode not in ('fp32','strata_q81','strata_i8'):raise ValueError('Invalid STRATA_NATIVE_MODE')
+    # Select from the existing node profile, not the ComfyUI launch environment.
+    native_mode={
+        "native_integration":"strata_i8",
+        "native_integration_q81":"strata_q81",
+        "native_integration_fp32":"fp32",
+    }[profile]
     model.mode=native_mode
     model.replay_gdn=True
     model.indexed_cuda=True

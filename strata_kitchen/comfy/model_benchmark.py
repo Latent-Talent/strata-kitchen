@@ -88,7 +88,7 @@ def run_model(output_dir,model_path,iterations=50,repeats=3,include_fused=False,
             report["assembly_progress"].append({"layer":i,"staged_bytes":staged,"host_available_bytes":available})
             save()
         model=Qwen4TextModel(ckpt,device,check,host_available,on_assembly=assembled)
-        if prompt_options is not None and prompt_options.get("profile") in ("long_context","native_integration"):
+        if prompt_options is not None and prompt_options.get("profile") in ("long_context","native_integration","native_integration_fp32","native_integration_q81"):
             model.enable_sparse_qsa(8192)
         report["assembly_seconds"]=perf_counter()-start;report["budget"]=model.budget
         report["config"]={"base_layers":model.n,"max_context":model.max_context,"max_batch":model.max_batch,"qsa_all_visible_budget":model.qsa_budget,
@@ -134,7 +134,7 @@ def run_model(output_dir,model_path,iterations=50,repeats=3,include_fused=False,
             stage("prompt_responses")
             if "profile" in prompt_options:
                 from .autonomous_benchmark import run_autonomous
-                if prompt_options.get("profile")=="native_integration":
+                if prompt_options.get("profile") in ("native_integration","native_integration_fp32","native_integration_q81"):
                     from .integration import run_integration as run_autonomous
                 elif prompt_options.get("profile") in ("optimization","parity","stride","streamline","long_context"):
                     from .optimization_benchmark import run_optimization as run_autonomous

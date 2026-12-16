@@ -80,7 +80,7 @@ class StrataKitchenCheckpointBenchmark:
             "iterations":("INT",{"default":50,"min":1,"max":200}),
             "repeats":("INT",{"default":2,"min":1,"max":5}),
             "include_fused":("BOOLEAN",{"default":True}),
-            "profile":(["native_integration","long_context","streamline","stride","parity","optimization","comprehensive","quick","exhaustive","prompts","model","components","sequence","isolated"],{"default":"native_integration"}),
+            "profile":(["native_integration","native_integration_fp32","native_integration_q81","long_context","streamline","stride","parity","optimization","comprehensive","quick","exhaustive","prompts","model","components","sequence","isolated"],{"default":"native_integration"}),
             "bank_limit":("INT",{"default":0,"min":0,"max":256}),
         },"optional":{
             "prompt":("STRING",{"default":"Explain why the sky is blue in three short sentences.","multiline":True}),
@@ -99,7 +99,7 @@ class StrataKitchenCheckpointBenchmark:
         return float("nan")
     def execute(self,model_path,layers,iterations,repeats,include_fused,profile="native_integration",bank_limit=0,prompt="Explain why the sky is blue in three short sentences.",max_new_tokens=512,run_suite=True,temperature=0.0):
         import folder_paths
-        if profile in ("native_integration","long_context","streamline","stride","parity","optimization","quick","comprehensive","exhaustive","prompts"):
+        if profile in ("native_integration","native_integration_fp32","native_integration_q81","long_context","streamline","stride","parity","optimization","quick","comprehensive","exhaustive","prompts"):
             from comfy.utils import ProgressBar
             from .model_benchmark import run_model,PROMPT_STAGES,AUTONOMOUS_STAGES
             progress=ProgressBar(len(PROMPT_STAGES if profile=="prompts" else AUTONOMOUS_STAGES))
