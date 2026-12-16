@@ -22,7 +22,7 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
     model.qsa_query_tile=32
     model.attention_mode="gqa"
     report["prompt_benchmarks"]=[]
-    report["autonomous"]={"profile":profile,"cases":[],"selected_target":"runtime_hc_reuse+fp16_kv+native_radix_qsa+gdn_device_commit+strata_router_bf16+target_verify_graph+device_draft_chain"}
+    report["autonomous"]={"profile":profile,"cases":[],"selected_target":"runtime_hc_reuse+fp16_kv+native_radix_qsa+gdn_device_commit+strata_router_bf16+target_verify_graph+device_draft_refresh_chain"}
     summary=report["autonomous"]
     rendered,ids=encode_chat(tokenizer,prompt)
     tasks=[(prompt,rendered,ids,min(max_new,128),stops)]

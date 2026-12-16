@@ -154,6 +154,7 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
     graph=None
     graph_runs=0;graph_captures=0
     draft_graph=None;draft_graph_runs=0;draft_graph_captures=0
+    draft_refresh_runs=0;draft_refresh_captures=0
     if first in stops:stop=first
     elif max_new==1:generated.append(first)
     else:
@@ -174,32 +175,31 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
                 dt=pending_tokens+[token]
                 dh=torch.cat(pending_hidden+[prev],0) if pending_hidden else prev
                 if draft.position!=target.position-len(pending_tokens):raise QualificationFailure("Draft cache misalignment")
-                dy,dh=draft_call(dt,dh,draft,check)
-                # Only the guaranteed row + refreshed accepted rows are kept
-                # in drafter. Chain extra predictions on a throwaway state.
+                # Captured refresh consumes the true accepted prefix and anchor.
+                # Decide before eager refresh so no duplicate cache writes occur.
                 proposals=[]
                 requested=adaptive_depth(result["rounds"]) if depth=="adaptive" else adaptive_cost_depth(result["rounds"]) if depth=="cost" else depth
                 n=min(requested,max_new-len(generated),model.max_context-target.position-1)
                 graph_draft=(getattr(model,"draft_graphs",False) and depth==4 and n==4
                     and draft_mode in (None,target_mode) and draft.position>=model.qsa_budget+5
-                    and draft.position+4<=model.max_context and model.n in draft.kv_pools
+                    and draft.position+len(dt)+4<=model.max_context and model.n in draft.kv_pools
                     and not draft.kv_pools[model.n].shared and not draft.kv_pools[model.n].borrowed_tail)
                 if draft_graph is not None and not graph_draft:
                     draft_graph_runs+=draft_graph.runs;draft_graph_captures+=draft_graph.captures
+                    draft_refresh_runs+=draft_graph.refresh_runs;draft_refresh_captures+=draft_graph.refresh_captures
                     draft_graph.close();draft_graph=None
                 if graph_draft:
                     if draft_graph is None:
                         from .draft_graph import DraftGraph
                         draft_graph=DraftGraph(model,draft)
                         draft_graph.__enter__()
-                    value,idx=dy[-1].max(-1)
-                    first_dev=torch.where(torch.isfinite(value),idx,-1)
-                    proposals=draft_graph.run_chain(first_dev,dh[-1:])
+                    proposals=draft_graph.refresh_and_chain(dt,dh)
                     # Speculative steps beyond the first EOS are discarded,
                     # exactly like the eager chain.
                     for j,p in enumerate(proposals):
                         if p in stops:proposals=proposals[:j+1];break
                 else:
+                    dy,dh=draft_call(dt,dh,draft,check)
                     proposed=pick(dy)
                     chain=fork_state(draft,borrow_tail=getattr(model,"replay_gdn",False)) if not optimized or (n>1 and proposed not in stops) else None
                     chain_hidden=dh[-1:].contiguous() if chain is not None else None
@@ -208,8 +208,8 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
                         if proposed in stops or j+1==n:break
                         dy,hh=draft_call([proposed],chain_hidden,chain,check)
                         chain_hidden=hh[-1:].contiguous();proposed=pick(dy)
-                    del chain,chain_hidden
-                del dy,dh
+                    del chain,chain_hidden,dy
+                del dh
                 after_draft=perf_counter()
                 window=[token]+proposals
                 use_graph=(getattr(model,"target_graphs",False) and commit=="prefix" and depth==4
@@ -287,12 +287,13 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
             try:
                 if draft_graph is not None:
                     draft_graph_runs+=draft_graph.runs;draft_graph_captures+=draft_graph.captures
+                    draft_refresh_runs+=draft_graph.refresh_runs;draft_refresh_captures+=draft_graph.refresh_captures
                     draft_graph.close()
             finally:
                 if graph is not None:
                     graph_runs+=graph.runs;graph_captures+=graph.captures
                     graph.close()
-    result.update(graph_rounds=graph_runs,graph_captures=graph_captures,draft_graph_rounds=draft_graph_runs,draft_graph_captures=draft_graph_captures)
+    result.update(graph_rounds=graph_runs,graph_captures=graph_captures,draft_graph_rounds=draft_graph_runs,draft_graph_captures=draft_graph_captures,draft_refresh_rounds=draft_refresh_runs,draft_refresh_captures=draft_refresh_captures)
     sync(model);elapsed=perf_counter()-begin;dec=max(0.,elapsed-ttft)
     result.update(generated_ids=generated,stop_id=stop,prefill_seconds=prefill,ttft_seconds=ttft,
         decode_seconds=dec,total_seconds=elapsed,prefill_tokens_per_second=len(ids)/max(prefill,1e-9),

@@ -17,6 +17,10 @@ class DraftGraph(TargetGraphs):
         self.origin=1
         self.refreshes=0
         self.table=None
+        self.refresh_graphs={}
+        self.refresh_runs=0
+        self.refresh_captures=0
+        self.initialized=False
 
     def __enter__(self):
         import comfy.ops as ops
@@ -57,9 +61,94 @@ class DraftGraph(TargetGraphs):
         raw,pooled=st.index[i]
         a=raw.new_zeros(m.max_context,raw.shape[-1])
         b=pooled.new_zeros(m.max_context//4,pooled.shape[-1])
+        a[:len(raw)].copy_(raw);b[:len(pooled)].copy_(pooled)
         self.graph_state.index={i:(a,b)}
+        self.initialized=True
         self.views=[SlabView(slab,raw,m.mode,m.dense_tile,True)
                     for slab,raw in zip((m.blocks[-1],m.head),self.raw)]
+
+    def _refresh_body(self,buf,n):
+        m=self.m;v,head=self.views;gs=self.graph_state
+        # Use the same multirow projections as eager draft refresh. The
+        # graph's Python width is fixed; positions remain device-resident.
+        v._q81_source=v._q81_codes=None
+        head._q81_source=head._q81_codes=None
+        v.native_bf16=m.strata_router
+        rows=self.table.index_select(0,buf["ids"]).reshape(n,-1,34)
+        e=(rows[...,:2].contiguous().view(torch.float16).float()*rows[...,2:].contiguous().view(torch.int8).float()).reshape(n,m.h)
+        hn=rms(buf["hidden"].flatten(1),v.plain("nextn.hnorm.weight"),m.eps).reshape_as(buf["hidden"])
+        en=rms(e,v.plain("nextn.enorm.weight"),m.eps)[:,None,:].expand_as(hn)
+        h=v.linear("nextn.eh_proj.weight",torch.cat((en,hn),dim=-1))
+        positions=buf["pos"]+buf["steps"]
+        rope=rope_factors(positions,m.nrot,m.rope_base,m.rope_factor)
+        x,inj=m.mix(v,h,"hc_attn")
+        # _attention consumes width and position from this object at
+        # capture time. Restore them immediately after construction.
+        old=(self.width,self.pos,self.group_steps)
+        self.width,self.pos,self.group_steps=n,buf["pos"],buf["groups"]
+        try:y=self._attention(v,x,gs,m.n,positions,rope)
+        finally:self.width,self.pos,self.group_steps=old
+        h=m.combine(h,y,inj)
+        x,inj=m.mix(v,h,"hc_ffn")
+        h=m.combine(h,m.ffn(v,x),inj)
+        x,_=m.mix(v,h[-1:],"nextn.hc_head",output=True)
+        logits=head.linear("output.weight",x)
+        value,idx=logits[-1].max(-1)
+        buf["first"].copy_(torch.where(torch.isfinite(value),idx,-1))
+        buf["last"].copy_(h[-1:])
+        v._q81_source=v._q81_codes=None
+        head._q81_source=head._q81_codes=None
+
+    def refresh_and_chain(self,tokens,hidden):
+        m=self.m;st=self.state;n=len(tokens);i=m.n
+        if not 1<=n<=5 or st.position<m.qsa_budget+5 or st.position+n+4>m.max_context:
+            raise RuntimeError("Invalid captured draft refresh")
+        self.stream.wait_stream(self.caller)
+        with torch.cuda.stream(self.stream):
+            if not self.initialized:self._init()
+            buf=self.refresh_graphs.get(n)
+            if buf is None:
+                buf={"ids":torch.empty(n,device=self.dev,dtype=torch.long),
+                     "hidden":torch.empty(n,m.hc,m.h,device=self.dev),
+                     "pos":torch.empty((),device=self.dev,dtype=torch.long),
+                     "steps":torch.arange(n,device=self.dev,dtype=torch.long),
+                     "groups":torch.arange((n+6)//4,device=self.dev,dtype=torch.long),
+                     "first":torch.empty((),device=self.dev,dtype=torch.long),
+                     "last":torch.empty(1,m.hc,m.h,device=self.dev),
+                     "graph":None,"runs":0}
+                self.refresh_graphs[n]=buf
+            buf["ids"].copy_(torch.tensor(tokens,device=self.dev,dtype=torch.long))
+            buf["hidden"].copy_(hidden);buf["pos"].fill_(st.position)
+            if buf["runs"]==0:self._refresh_body(buf,n)
+            elif buf["graph"] is None:
+                buf["graph"]=torch.cuda.CUDAGraph()
+                with torch.cuda.graph(buf["graph"],stream=self.stream,capture_error_mode="thread_local"):
+                    self._refresh_body(buf,n)
+                buf["graph"].replay();self.refresh_captures+=1
+            else:buf["graph"].replay()
+            buf["runs"]+=1;self.refresh_runs+=1
+            st.position+=n
+            # Publish only the true prefix. Graph branch writes beyond
+            # logical length; eager fallback receives correctly sized views.
+            pool=st.kv_pools[i]
+            pool.length=st.position-self.origin
+            st.kv[i]=pool.views()
+            a,b=self.graph_state.index[i]
+            st.index[i]=(a[:pool.length],b[:pool.length//4])
+            self.pos.fill_(st.position);self.token.copy_(buf["first"].reshape(1))
+            self.hidden.copy_(buf["last"])
+            if self.runs==0:self._body()
+            elif self.graph is None:
+                self.graph=torch.cuda.CUDAGraph()
+                with torch.cuda.graph(self.graph,stream=self.stream,capture_error_mode="thread_local"):
+                    self._body()
+                self.graph.replay();self.captures+=1
+            else:self.graph.replay()
+            ids=self.proposals.tolist()
+        self.caller.wait_stream(self.stream)
+        if any(t<0 for t in ids):raise RuntimeError("Nonfinite draft logits")
+        self.runs+=1
+        return ids
 
     def _body(self):
         m=self.m;v,head=self.views;gs=self.graph_state
@@ -131,5 +220,11 @@ class DraftGraph(TargetGraphs):
         pass
 
     def close(self):
-        try:super().close()
-        finally:self.table=None
+        try:
+            self.stream.synchronize()
+            for buf in self.refresh_graphs.values():
+                if buf["graph"] is not None:buf["graph"].reset()
+            self.refresh_graphs.clear()
+        finally:
+            try:super().close()
+            finally:self.table=None
