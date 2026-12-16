@@ -171,3 +171,38 @@ def test_group32_large_route_plan(cuda_extension,fused_subwarp):
     for t in (0,31,63):
         m,p,y=staged_reference(cpu,spec,xq[t:t+1].cpu(),hq[t*8:(t+1)*8].cpu(),ids[t:t+1],scores[t:t+1])
         check_parity(mid[t:t+1],m);check_parity(parts[t:t+1],p);check_parity(out[t:t+1],y)
+
+
+@pytest.mark.parametrize("fmt",["IQ4_XS","Q4_0"])
+@pytest.mark.parametrize("t",[1,3,5,9,17])
+@pytest.mark.parametrize("pattern",["hot","spread"])
+def test_native_fused_gu_exact(cuda_extension,fmt,t,pattern):
+    # Compare the new fused route directly with the qualified unfused
+    # INT8 path, including all activation bytes and final output.
+    spec=ExpertSpec(8,2048,512,fmt,fmt)
+    dev=cuda_extension
+    raw=make_bank(spec).to(dev)
+    x,ids,scores=(v.to(dev) for v in inputs(spec,t,4,pattern=pattern))
+    old=q81_workspace(spec,t,4,dev)
+    new=q81_workspace(spec,t,4,dev)
+    q81_moe_out(raw,spec,x,ids,scores,*old,group32=True,fused_subwarp=128)
+    q81_moe_out(raw,spec,x,ids,scores,*new,group32=True,fused_subwarp=256)
+    # Only active plan entries are initialized. Compare numerical outputs.
+    for a,b in zip(old[1:],new[1:]):
+        torch.testing.assert_close(a,b,rtol=0,atol=0)
+
+    stream=torch.cuda.Stream(device=dev)
+    stream.wait_stream(torch.cuda.current_stream(dev))
+    graph=torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph,stream=stream):
+            q81_moe_out(raw,spec,x,ids,scores,*new,group32=True,fused_subwarp=256)
+        xx,ii,ww=inputs(spec,t,4,seed=74,pattern=pattern)
+        x.copy_(xx);ids.copy_(ii);scores.copy_(ww)
+        q81_moe_out(raw,spec,x,ids,scores,*old,group32=True,fused_subwarp=128)
+        graph.replay()
+        for a,b in zip(old[1:],new[1:]):
+            torch.testing.assert_close(a,b,rtol=0,atol=0)
+    finally:
+        torch.cuda.synchronize(dev)
+        graph.reset()

@@ -210,7 +210,7 @@ class SlabView:
             sub={"group32":0,"fused8":8,"fused16":16}.get(self.mode,(8 if spec.gate_up_format=="Q4_0" else 16) if t==1 else 0)
             if self.native_verify_moe and 2<=t<=16:sub=32
             if self.mode in ('strata_q81','strata_i8') and spec.gate_up_format in ('IQ4_XS','Q4_0') and spec.down_format in ('IQ4_XS','Q4_0'):
-                sub=128 if self.mode=='strata_i8' else 64
+                sub=256 if self.mode=='strata_i8' else 64
             q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq,group32=True,fused_subwarp=sub)
         return out
 

@@ -23,3 +23,21 @@ remains the one test. Build and GPU correctness remain unverified.
 No launch changes or STRATA_NATIVE_MODE environment variable are required.
 The existing profile widget controls precision, and native_integration now
 selects the experimental INT8 candidate. No automatic fallback hides failures.
+
+## Fused native gate/up quantization
+5f0d61ff qualified all six INT8 cases on RTX4090: 68.24/71.37 t/s
+short graph greedy/MTP and 86.13/116.63 t/s long graph greedy/MTP.
+Long prefill remained 508.64 t/s. The next candidate uses the same
+qualified DP4A and MMA dot orders, but fuses gate/up, SwiGLU and the
+Q8_1 intermediate store in both expert group paths, matching Strata's
+native GU quantization structure. The 64-row MMA tile stages eight
+routes in shared memory; each warp quantizes two consecutive 32-row
+blocks using the established q81_store routine. Small groups use the
+existing warp fusion with native integer scaling. Decode widths below
+four omit the MMA launches; prefill and verification retain grouped
+MMA for larger expert groups. Intermediate FP32 values remain available
+for regression checks. Old selector 128 remains the unfused reference;
+selector 256 is used by native_integration. No new profile, environment
+variable, weight packing, or native allocator change. Exact buffer
+and graph replay tests compare selectors 128 and 256. GPU build and
+throughput are not yet verified.

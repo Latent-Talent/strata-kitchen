@@ -633,9 +633,9 @@ template<int F> __device__ __forceinline__ float native_group_scaled(const uint8
         return __fmul_rn(__fmul_rn(half_at(w),dx),float(dot*(ls-32)));
     }else return __fmul_rn(__fmul_rn(half_at(w+18*g),dx),float(dot));
 }
-template<int F,int B,bool GU>
+template<int F,int B,bool GU,bool FUSE_Q=false>
 __global__ void grouped_i8_mma(const uint8_t* raw,const uint8_t* x,const int32_t* plan,float* dst,
-    int e,int k,int64_t h,int64_t f,int64_t stride,int64_t down_off){
+    int e,int k,int64_t h,int64_t f,int64_t stride,int64_t down_off,uint8_t* hq=nullptr){
     const int group=blockIdx.y;
     if(group>=plan[0])return;
     const int32_t* groups=plan+1;const int32_t* starts=groups+e;const int32_t* entries=starts+e+1;
@@ -643,6 +643,9 @@ __global__ void grouped_i8_mma(const uint8_t* raw,const uint8_t* x,const int32_t
     if(count<4)return; // smaller groups use exact grouped DP4A kernel
     const int lane=threadIdx.x&31,warp=threadIdx.x>>5,g=lane>>2,tig=lane&3;
     const int64_t nr=GU?f:h,nc=GU?h:f,rb=nc/256*B,ab=nc/32*36;
+    // A complete CTA produces 64 rows for up to eight routes. Each
+    // route is quantized in its original 32-row blocks, exactly as q81_quant.
+    __shared__ float activated[(GU&&FUSE_Q)?8:1][(GU&&FUSE_Q)?64:1];
     const int64_t row0=int64_t(blockIdx.x)*64+warp*16+g,row1=row0+8;
     if(row0>=nr)return; // supported expert dimensions divisible by 256
     const uint8_t* blob=raw+int64_t(groups[group])*stride+(GU?0:down_off);
@@ -705,7 +708,20 @@ __global__ void grouped_i8_mma(const uint8_t* raw,const uint8_t* x,const int32_t
                 int en=entries[first+col];int64_t row=j<2?row0:row1;
                 float v=sum[j];if constexpr(GU)v=(v/(1.f+expf(-v)))*up[j];
                 dst[int64_t(en)*nr+row]=v;
+                if constexpr(GU&&FUSE_Q)activated[col][warp*16+g+(j>=2?8:0)]=v;
             }
+        }
+        if constexpr(GU&&FUSE_Q){
+            __syncthreads();
+            // Each warp owns a route's two contiguous activation blocks.
+            // q81_store retains the established XOR reduction and rounding.
+            for(int col=warp;col<n;col+=4){
+                int en=entries[first+col];
+                uint8_t* dstq=hq+(int64_t(en)*(f/32)+2*blockIdx.x)*36;
+                q81_store(activated[col][lane],dstq,lane);
+                q81_store(activated[col][lane+32],dstq+36,lane);
+            }
+            __syncthreads();
         }
     }
 }
@@ -775,7 +791,7 @@ __global__ void grouped_gu_quant(const uint8_t* raw,const uint8_t* x,const int32
 // Each warp produces four rows with the same arithmetic as grouped_q81.
 // This keeps the CTA at 256 threads rather than 1024 and does not alter
 // the quantized dot or warp reduction order. Inspired by Strata native GU.
-template<int F,int B,int TILE>
+template<int F,int B,int TILE,bool STRATA_IQ4=false,bool SMALL_ONLY=false>
 __global__ void grouped_gu_quant_warp(const uint8_t* raw,const uint8_t* x,const int32_t* plan,
                 float* mid,uint8_t* hq,int e,int k,int64_t h,int64_t f,int64_t stride) {
     const int group_id=blockIdx.y;
@@ -789,6 +805,7 @@ __global__ void grouped_gu_quant_warp(const uint8_t* raw,const uint8_t* x,const 
     const int32_t* groups=plan+1;
     const int32_t* starts=groups+e;
     const int32_t* entries=starts+e+1;
+    if constexpr(SMALL_ONLY)if(starts[group_id+1]-starts[group_id]>=4)return;
     const uint8_t* blob=raw+int64_t(groups[group_id])*stride;
     for(int first=starts[group_id];first<starts[group_id+1];first+=TILE) {
         const int n=min(TILE,starts[group_id+1]-first);
@@ -807,7 +824,7 @@ __global__ void grouped_gu_quant_warp(const uint8_t* raw,const uint8_t* x,const 
             float s[TILE]={},u[TILE]={};
             const int g=lane&7;
             for(int64_t b=lane>>3;b<h/256;b+=4)
-                full_group_dot<F,TILE,true>(wr+b*B,ur+b*B,g,a,n,b,grid,s,u);
+                full_group_dot<F,TILE,true,STRATA_IQ4>(wr+b*B,ur+b*B,g,a,n,b,grid,s,u);
             #pragma unroll
             for(int t=0;t<TILE;++t)if(t<n){
                 for(int d=16;d;d>>=1){
@@ -835,7 +852,7 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
     check(scores,dev,at::kFloat);check(plan,dev,at::kInt);check(mid,dev,at::kFloat);
     check(parts,dev,at::kFloat);check(out,dev,at::kFloat);check(xq,dev,at::kByte);check(hq,dev,at::kByte);
     TORCH_CHECK(gu_fmt>=0&&gu_fmt<=3&&down_fmt>=0&&down_fmt<=3&&(tile==1||tile==4),"Invalid packed formats or tile");
-    TORCH_CHECK((fused_subwarp==0||fused_subwarp==8||fused_subwarp==16||fused_subwarp==32||fused_subwarp==64||fused_subwarp==128)&&(!fused_subwarp||group32),"Fused quantization requires group32 and subwarp 8 or 16");
+    TORCH_CHECK((fused_subwarp==0||fused_subwarp==8||fused_subwarp==16||fused_subwarp==32||fused_subwarp==64||fused_subwarp==128||fused_subwarp==256)&&(!fused_subwarp||group32),"Fused quantization requires group32 and subwarp 8 or 16");
     TORCH_CHECK(raw.dim()==2&&x.dim()==2&&ids.dim()==2&&scores.dim()==2&&plan.dim()==1&&mid.dim()==3&&parts.dim()==3&&out.dim()==2,
                 "Invalid routed dimensions");
     const int64_t e=raw.size(0),t=x.size(0),h=x.size(1),k=ids.size(1),f=mid.size(2);
@@ -878,7 +895,29 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
     #define WRUN(TILE) if(gu_fmt==0) {WGU(0,144,TILE);} else if(gu_fmt==1) {WGU(1,136,TILE);} else if(gu_fmt==2) {WGU(2,110,TILE);} else {WGU(3,144,TILE);} \
         C10_CUDA_KERNEL_LAUNCH_CHECK(); \
         if(down_fmt==0) {DOWN(0,144,TILE,true);} else if(down_fmt==1) {DOWN(1,136,TILE,true);} else if(down_fmt==2) {DOWN(2,110,TILE,true);} else {DOWN(3,144,TILE,true);}
-    if(fused_subwarp>=64){
+    if(fused_subwarp==256){
+        // Native fused gate/up + SwiGLU + Q8_1. Small groups use the
+        // exact DP4A warp order; large groups use the qualified MMA order.
+        // No global readback/requantization of the intermediate matrix.
+        TORCH_CHECK((gu_fmt==1||gu_fmt==3)&&(down_fmt==1||down_fmt==3),"Native Q81 supports IQ4_XS/Q4_0");
+        #define FUSED_NATIVE_GU(F,B,SM) grouped_gu_quant_warp<F,B,4,true,SM><<<dim3(f/32,cap),256,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),hq.data_ptr<uint8_t>(),int(e),int(k),h,f,stride)
+        #define FUSED_NATIVE_DN(F,B,SM) grouped_q81<F,B,4,false,true,true,SM><<<dgrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),hq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off)
+        #define FUSED_MMA_GU(F,B) grouped_i8_mma<F,B,true,true><<<dim3(f/64,cap),128,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off,hq.data_ptr<uint8_t>())
+        #define FUSED_MMA_DN(F,B) grouped_i8_mma<F,B,false><<<dim3(h/64,cap),128,0,stream>>>(raw.data_ptr<uint8_t>(),hq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off)
+        if(t<4){
+            // Actual router emits distinct IDs per token. This path also
+            // handles repeated external IDs through the all-group DP4A loop.
+            if(gu_fmt==1){FUSED_NATIVE_GU(1,136,false);}else{FUSED_NATIVE_GU(3,144,false);}
+            if(down_fmt==1){FUSED_NATIVE_DN(1,136,false);}else{FUSED_NATIVE_DN(3,144,false);}
+        }else{
+            if(gu_fmt==1){FUSED_NATIVE_GU(1,136,true);FUSED_MMA_GU(1,136);}else{FUSED_NATIVE_GU(3,144,true);FUSED_MMA_GU(3,144);}
+            if(down_fmt==1){FUSED_NATIVE_DN(1,136,true);FUSED_MMA_DN(1,136);}else{FUSED_NATIVE_DN(3,144,true);FUSED_MMA_DN(3,144);}
+        }
+        #undef FUSED_NATIVE_GU
+        #undef FUSED_NATIVE_DN
+        #undef FUSED_MMA_GU
+        #undef FUSED_MMA_DN
+    }else if(fused_subwarp>=64){
         // 64: native Q81 integer-scale DP4A; 128: same small-group path
         // plus INT8 tensor-core groups. Other formats retain old path.
         TORCH_CHECK((gu_fmt==1||gu_fmt==3)&&(down_fmt==1||down_fmt==3),"Native Q81 supports IQ4_XS/Q4_0");

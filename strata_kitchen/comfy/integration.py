@@ -38,6 +38,7 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
     summary=report["autonomous"]
     summary['tensorcore_qsa']=model.tensorcore_qsa
     summary['activation_mode']=native_mode
+    if native_mode=='strata_i8':summary['selected_target']+='+fused_native_gu_q81'
     if native_mode!='fp32':summary['selected_target']=summary['selected_target'].replace('strata_bitplane_fp32','strata_bitplane_q81')+'+'+native_mode
     if model.tensorcore_qsa:summary['selected_target']+='+strata_tf32_qsa'
     rendered,ids=encode_chat(tokenizer,prompt)
