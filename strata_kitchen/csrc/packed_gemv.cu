@@ -1044,6 +1044,113 @@ __global__ void dense32_tiled_kernel(const uint8_t* raw,const float* x,const uin
     }
 }
 
+// Strata dense_i8_tc.cu SM80 m16n8k32 layout (MIT, Niko1221 and
+// contributors, 68d642db54d4e41054f74ff09d9d173dbcaa446d).
+// Local exact-reduction variant: the original DP4A warp owns K groups
+// g=lane+32*i. Visit its 32 logical lanes in bit-reversed order so
+// the five-level reduction tree matches shfl_down(16,8,4,2,1).
+// A small binary stack avoids retaining 32 partials for every output.
+// Read packed GGUF directly; no expanded matrix or persistent copy.
+__global__ void dense_i8_exact(const uint8_t* raw,const uint8_t* q,float* out,
+                               int rows,int cols,int tokens){
+    int lane=threadIdx.x&31,warp=threadIdx.x>>5,g=lane>>2,tig=lane&3;
+    int r0=blockIdx.x*64+warp*16+g,r1=r0+8,t0=blockIdx.y*8;
+    int ng=cols/32,tt=t0+g;
+    float tree[5][4]={},result[4]={};
+    for(int order=0;order<32;++order){
+        int start=int(__brev(unsigned(order))>>27);
+        float partial[4]={};
+        for(int k=start;k<ng;k+=32){
+            const uint8_t* w0=raw+(int64_t(min(r0,rows-1))*ng+k)*34;
+            const uint8_t* w1=raw+(int64_t(min(r1,rows-1))*ng+k)*34;
+            const uint8_t* a=q+(int64_t(min(tt,tokens-1))*ng+k)*36;
+            uint32_t b0=tt<tokens?bytes4(a+4+tig*4):0u;
+            uint32_t b1=tt<tokens?bytes4(a+20+tig*4):0u;
+            float dx=tt<tokens?half_at(a):0.f;
+            float d0=__shfl_sync(0xffffffff,dx,2*tig*4);
+            float d1=__shfl_sync(0xffffffff,dx,(2*tig+1)*4);
+            int d[4]={};
+            expert_mma(d,bytes4(w0+2+tig*4),bytes4(w1+2+tig*4),
+                bytes4(w0+18+tig*4),bytes4(w1+18+tig*4),b0,b1);
+            float dw0=half_at(w0),dw1=half_at(w1);
+            partial[0]=fmaf(dw0*d0,float(d[0]),partial[0]);
+            partial[1]=fmaf(dw0*d1,float(d[1]),partial[1]);
+            partial[2]=fmaf(dw1*d0,float(d[2]),partial[2]);
+            partial[3]=fmaf(dw1*d1,float(d[3]),partial[3]);
+        }
+        int level=0;
+        while(level<5&&(order&(1<<level))){
+            #pragma unroll
+            for(int j=0;j<4;++j)partial[j]=__fadd_rn(tree[level][j],partial[j]);
+            ++level;
+        }
+        #pragma unroll
+        for(int j=0;j<4;++j){
+            if(level<5)tree[level][j]=partial[j];
+            else result[j]=partial[j];
+        }
+    }
+    #pragma unroll
+    for(int j=0;j<4;++j){
+        int r=j<2?r0:r1,t=t0+2*tig+(j&1);
+        if(r<rows&&t<tokens)out[int64_t(t)*rows+r]=result[j];
+    }
+}
+void dense_i8_exact_cuda(const at::Tensor& raw,const at::Tensor& q,at::Tensor out){
+    auto dev=raw.device();check(raw,dev,at::kByte);check(q,dev,at::kByte);check(out,dev,at::kFloat);
+    TORCH_CHECK(raw.dim()==2&&q.dim()==2&&out.dim()==2&&raw.size(0)>0&&raw.size(1)>0&&raw.size(1)%34==0&&q.size(1)%36==0&&raw.size(1)/34==q.size(1)/36&&q.size(0)>0&&q.size(0)<=512&&out.size(0)==q.size(0)&&out.size(1)==raw.size(0),"Invalid exact dense INT8 geometry");
+    TORCH_CHECK(!overlaps(out,raw)&&!overlaps(out,q),"Exact dense INT8 output overlap");
+    c10::cuda::CUDAGuard guard(dev);auto st=c10::cuda::getCurrentCUDAStream(raw.get_device());
+    dense_i8_exact<<<dim3((raw.size(0)+63)/64,(q.size(0)+7)/8),128,0,st.stream()>>>(raw.data_ptr<uint8_t>(),q.data_ptr<uint8_t>(),out.data_ptr<float>(),int(raw.size(0)),int(raw.size(1)/34*32),int(q.size(0)));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// Paired shared-expert gate/up. Preserve the exact two independent
+// dense32 reductions, but share the activation fetch and launch.
+// Strata shared_expert.cu paired GU structure; local GGUF DP4A adapter.
+template<int TILE>
+__global__ void shared_gu_pair(const uint8_t* gate,const uint8_t* up,const uint8_t* q,
+                               float* a,float* b,int rows,int cols,int tokens){
+    int lane=threadIdx.x&31,ng=cols/32;
+    int64_t row=int64_t(blockIdx.x)*4+(threadIdx.x>>5);
+    int t0=blockIdx.y*TILE;
+    if(row>=rows)return;
+    float ag[TILE]={},au[TILE]={};
+    for(int k=lane;k<ng;k+=32){
+        const uint8_t* wg=gate+(row*ng+k)*34;
+        const uint8_t* wu=up+(row*ng+k)*34;
+        int gc[8],uc[8];
+        #pragma unroll
+        for(int j=0;j<8;++j){gc[j]=int(bytes4(wg+2+4*j));uc[j]=int(bytes4(wu+2+4*j));}
+        float dg=half_at(wg),du=half_at(wu);
+        #pragma unroll
+        for(int t=0;t<TILE;++t)if(t0+t<tokens){
+            const uint8_t* x=q+(int64_t(t0+t)*ng+k)*36;
+            int ig=0,iu=0;
+            #pragma unroll
+            for(int j=0;j<8;++j){int v=int(bytes4(x+4+4*j));ig=__dp4a(gc[j],v,ig);iu=__dp4a(uc[j],v,iu);}
+            ag[t]+=dg*half_at(x)*ig;au[t]+=du*half_at(x)*iu;
+        }
+    }
+    #pragma unroll
+    for(int t=0;t<TILE;++t){
+        for(int d=16;d;d>>=1){ag[t]+=__shfl_down_sync(0xffffffff,ag[t],d);au[t]+=__shfl_down_sync(0xffffffff,au[t],d);}
+        if(lane==0&&t0+t<tokens){a[int64_t(t0+t)*rows+row]=ag[t];b[int64_t(t0+t)*rows+row]=au[t];}
+    }
+}
+void shared_gu_pair_cuda(const at::Tensor& gate,const at::Tensor& up,const at::Tensor& q,at::Tensor a,at::Tensor b){
+    auto dev=gate.device();check(gate,dev,at::kByte);check(up,dev,at::kByte);check(q,dev,at::kByte);check(a,dev,at::kFloat);check(b,dev,at::kFloat);
+    TORCH_CHECK(gate.dim()==2&&gate.sizes()==up.sizes()&&gate.size(0)>0&&gate.size(1)>0&&gate.size(1)%34==0&&q.dim()==2&&q.size(1)==gate.size(1)/34*36&&q.size(0)>0&&q.size(0)<=512&&a.dim()==2&&a.size(0)==q.size(0)&&a.size(1)==gate.size(0)&&a.sizes()==b.sizes(),"Invalid shared GU geometry");
+    for(const auto* in:{&gate,&up,&q})TORCH_CHECK(!overlaps(a,*in)&&!overlaps(b,*in),"Shared GU output alias");
+    TORCH_CHECK(!overlaps(a,b),"Shared GU outputs alias");
+    c10::cuda::CUDAGuard guard(dev);auto st=c10::cuda::getCurrentCUDAStream(gate.get_device());
+    int rows=gate.size(0),cols=gate.size(1)/34*32,t=q.size(0);
+    #define PAIR(T) shared_gu_pair<T><<<dim3((rows+3)/4,(t+T-1)/T),128,0,st.stream()>>>(gate.data_ptr<uint8_t>(),up.data_ptr<uint8_t>(),q.data_ptr<uint8_t>(),a.data_ptr<float>(),b.data_ptr<float>(),rows,cols,t)
+    if(t==1){PAIR(1);}else if(t<=8){PAIR(8);}else{PAIR(4);}
+    #undef PAIR
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 // Ada-compatible tensor-core projection for Q8_0 x Q8_1.
 // One warp computes a 16x16 tile; each K32 group has independent scales.
 // Codes are exact in FP16 and integer dot sums are exact in FP32.
@@ -1137,6 +1244,8 @@ void dense32_out_cuda(const at::Tensor& raw,const at::Tensor& x,at::Tensor out,
 }
 TORCH_LIBRARY_FRAGMENT(strata_kitchen,m) {
     m.def("dense_q8_tc_out(Tensor raw, Tensor q, Tensor(a!) out) -> ()");
+    m.def("dense_i8_exact_out(Tensor raw, Tensor q, Tensor(a!) out) -> ()");
+    m.def("shared_gu_pair_out(Tensor gate, Tensor up, Tensor q, Tensor(a!) a, Tensor(b!) b) -> ()");
     m.def("dense32_out(Tensor raw, Tensor x, Tensor(a!) out, Tensor? q, int fmt, int tile=1) -> ()");
     m.def("packed_gemv_out(Tensor raw, Tensor x, Tensor(a!) out, int format) -> ()");
     m.def("q81_out(Tensor x, Tensor(a!) q) -> ()");
@@ -1146,6 +1255,8 @@ TORCH_LIBRARY_FRAGMENT(strata_kitchen,m) {
 TORCH_LIBRARY_IMPL(strata_kitchen,CUDA,m) {
     m.impl("packed_gemv_out",&packed_gemv_out_cuda);
     m.impl("dense_q8_tc_out",&dense_q8_tc_cuda);
+    m.impl("dense_i8_exact_out",&dense_i8_exact_cuda);
+    m.impl("shared_gu_pair_out",&shared_gu_pair_cuda);
     m.impl("dense32_out",&dense32_out_cuda);
     m.impl("packed_grouped_moe_out",&packed_grouped_moe_out_cuda);
     m.impl("q81_out",&q81_out_cuda);

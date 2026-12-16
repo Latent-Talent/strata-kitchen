@@ -21,7 +21,7 @@ def fork_state(state,borrow_tail=False):
     # tensors, never mutate prior values in the currently qualified model.
     if not state.valid:raise RuntimeError("Cannot snapshot invalid request")
     return RequestState(position=state.position,tokens=list(state.tokens),
-        conv=dict(state.conv),delta={i:v.clone() for i,v in state.delta.items()},
+        conv=dict(state.conv),delta={i:v.clone() for i,v in state.delta.items()},gdn_transposed=state.gdn_transposed,
         kv=dict(state.kv),ple_conv=dict(state.ple_conv),index=dict(state.index),kv_pools={i:(p.fork_tail() if borrow_tail else p.fork()) for i,p in state.kv_pools.items()},valid=True)
 
 def pick(y):

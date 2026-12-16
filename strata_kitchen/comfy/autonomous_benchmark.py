@@ -63,7 +63,7 @@ def commit_prefix(state,start,window,keep,history_size,reuse_kv=False,device_kee
             if device_keep is None:
                 device_keep=torch.tensor(keep,device=next(iter(state.delta.values())).device,dtype=torch.long)
             for i,(k,v,gate,beta) in replay.items():
-                torch.ops.strata_kitchen.gdn_commit_dev(state.delta[i],k,v,gate,beta,device_keep)
+                torch.ops.strata_kitchen.gdn_commit_dev(state.delta[i],k,v,gate,beta,device_keep,state.gdn_transposed)
     if keep<n:
         if replay is None:
             if set(trace["delta"])!=set(state.delta):
@@ -239,7 +239,7 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
                     expected=torch.tensor(proposals,device=vy.device,dtype=torch.long)
                     device_keep=(indices[:-1]==expected).long().cumprod(0).sum()+1
                     for i,(k,v,gate,beta) in target.trace.get("gdn_replay",{}).items():
-                        torch.ops.strata_kitchen.gdn_commit_dev(target.delta[i],k,v,gate,beta,device_keep)
+                        torch.ops.strata_kitchen.gdn_commit_dev(target.delta[i],k,v,gate,beta,device_keep,target.gdn_transposed)
                     target.trace["gdn_committed"]=True
                     packed=torch.cat((device_keep.reshape(1),indices)).tolist()
                     if any(j<0 for j in packed[1:]):raise QualificationFailure("Nonfinite logits")

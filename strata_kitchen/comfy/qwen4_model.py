@@ -179,7 +179,9 @@ class SlabView:
         q=None
         if self.mode in ("all_q81","strata_q81","strata_i8") or (self.mode in ("fast","group32","fused8","fused16") and (e.shape[1]>=65536 or (len(a)>=4 and e.size>=8*MIB))):
             q=self.activation_codes(x,a)
-        if self.tensorcore_q8 and e.fmt=="Q8_0" and q is not None and 8<=len(a)<=512 and e.shape[1]<65536:
+        if self.mode=="strata_i8" and e.fmt=="Q8_0" and q is not None and 5<=len(a)<=512 and 2048<=e.shape[1]<65536 and e.shape[0]%1024==0:
+            torch.ops.strata_kitchen.dense_i8_exact_out(raw,q,out)
+        elif self.tensorcore_q8 and e.fmt=="Q8_0" and q is not None and 8<=len(a)<=512 and e.shape[1]<65536:
             torch.ops.strata_kitchen.dense_q8_tc_out(raw,q,out)
         elif self.dense_tile>1 and len(a)>1:
             # Cover the entire verification window with one weight-row
@@ -188,6 +190,18 @@ class SlabView:
             torch.ops.strata_kitchen.dense32_out(raw,a,out,q,("Q8_0","Q4_0","IQ4_NL").index(e.fmt),tile)
         else:dense_out(raw,a,out,e.fmt,q)
         return out.reshape(*x.shape[:-1],e.shape[1])
+    def shared_expert(self,x):
+        ge=self.slab.entries["ffn_gate_shexp.weight"]
+        ue=self.slab.entries["ffn_up_shexp.weight"]
+        if self.mode=="strata_i8" and ge.fmt==ue.fmt=="Q8_0" and ge.shape==ue.shape:
+            a=x.float().contiguous()
+            q=self.activation_codes(x,a)
+            g=self.raw[ge.offset:ge.offset+ge.size].view(ge.shape[1],-1)
+            u=self.raw[ue.offset:ue.offset+ue.size].view(ue.shape[1],-1)
+            gv=a.new_empty(len(a),ge.shape[1]);uv=torch.empty_like(gv)
+            torch.ops.strata_kitchen.shared_gu_pair_out(g,u,q,gv,uv)
+            return self.linear("ffn_down_shexp.weight",F.silu(gv)*uv)
+        return self.linear("ffn_down_shexp.weight",F.silu(self.linear("ffn_gate_shexp.weight",x))*self.linear("ffn_up_shexp.weight",x))
     def expert(self,x,ids,scores):
         spec=self.slab.spec
         raw=self.raw[self.slab.expert_offset:self.slab.expert_offset+spec.experts*spec.stride].view(spec.experts,spec.stride)
@@ -233,6 +247,7 @@ class RequestState:
     tokens:list=field(default_factory=list)
     conv:dict=field(default_factory=dict)
     delta:dict=field(default_factory=dict)
+    gdn_transposed:bool=False
     kv:dict=field(default_factory=dict)
     ple_conv:dict=field(default_factory=dict)
     valid:bool=True
@@ -463,18 +478,19 @@ class Qwen4TextModel(torch.nn.Module):
             q=q.reshape(t,self.hk,self.ds);k=k.reshape_as(q);val=val.reshape(t,self.hv,self.ds)
             q=q*torch.rsqrt(q.square().sum(-1,keepdim=True)+self.eps)
             k=k*torch.rsqrt(k.square().sum(-1,keepdim=True)+self.eps)
+        if not state.delta:state.gdn_transposed=(self.mode=='strata_i8' and self.gdn_mode=='window')
         if i not in state.delta:state.delta[i]=x.new_zeros(self.ds,self.hv,self.ds)
         out=torch.empty_like(val)
         if state.trace is not None and self.replay_gdn:
             q,k,val,gate,beta=(a.contiguous() for a in (q,k,val,gate,beta))
-            torch.ops.strata_kitchen.gdn_verify_out(state.delta[i],q,k,val,gate,beta,out)
+            torch.ops.strata_kitchen.gdn_verify_out(state.delta[i],q,k,val,gate,beta,out,state.gdn_transposed)
             # No recurrent state is advanced until the accepted count exists.
             # Save compact, weight-independent inputs; never a native pointer.
             state.trace.setdefault("gdn_replay",{})[i]=(k,val,gate,beta)
         elif self.gdn_mode=="window" or state.trace is not None:
             trace=x.new_empty((t-1 if state.trace is not None else 0,*state.delta[i].shape))
             torch.ops.strata_kitchen.gdn_window_out(state.delta[i],q.contiguous(),k.contiguous(),val.contiguous(),
-                gate.contiguous(),beta.contiguous(),out,trace,False,False)
+                gate.contiguous(),beta.contiguous(),out,trace,False,False,state.gdn_transposed)
             if state.trace is not None:state.trace["delta"][i]=trace
         else:
             for j in range(t):
@@ -482,6 +498,12 @@ class Qwen4TextModel(torch.nn.Module):
                              gate[j].contiguous(),beta[j].contiguous(),out[j],pairing="tiled",backend="strata")
         if self.fused_gdn:
             finished=torch.empty_like(out)
+            if self.mode=="strata_i8" and v.reuse_q81:
+                qcodes=torch.empty(t,self.hv*self.ds//32*36,device=x.device,dtype=torch.uint8)
+                torch.ops.strata_kitchen.gdn_finish_quant_out(out,z.contiguous(),v.plain("ssm_norm.weight").contiguous(),finished,qcodes,self.eps)
+                flat=finished.flatten(1)
+                v._q81_source=flat;v._q81_codes=qcodes
+                return v.linear("ssm_out.weight",flat)
             torch.ops.strata_kitchen.gdn_finish_out(out,z.contiguous(),v.plain("ssm_norm.weight").contiguous(),finished,self.eps)
             out=finished
         else:out=self.rms(out,v.plain("ssm_norm.weight"),self.eps)*z.sigmoid()
@@ -557,7 +579,7 @@ class Qwen4TextModel(torch.nn.Module):
             score=a.new_empty(len(a),self.k);ctr=torch.empty(len(a),device=a.device,dtype=torch.int32)
             torch.ops.strata_kitchen.strata_route_out(gate,a,sgw,logits,sg,ids,score,ctr,self.route_scale)
             routed=v.expert(a,ids,score)
-            shared=v.linear("ffn_down_shexp.weight",F.silu(v.linear("ffn_gate_shexp.weight",a))*v.linear("ffn_up_shexp.weight",a))
+            shared=v.shared_expert(a)
             return routed+shared*sg.sigmoid()[:,None]
         logits=v.linear("ffn_gate_inp.weight",x)
         if self.fast_routing:
@@ -567,7 +589,7 @@ class Qwen4TextModel(torch.nn.Module):
             score,ids=logits.softmax(-1).topk(self.k,dim=-1)
             score=score/score.sum(-1,keepdim=True)*self.route_scale
         routed=v.expert(x,ids,score)
-        shared=v.linear("ffn_down_shexp.weight",F.silu(v.linear("ffn_gate_shexp.weight",x))*v.linear("ffn_up_shexp.weight",x))
+        shared=v.shared_expert(x)
         return routed+shared*v.linear("ffn_gate_inp_shexp.weight",x).sigmoid()[:,None]
     def _mark(self,label):
         if self.profile_callback is not None:self.profile_callback(label)

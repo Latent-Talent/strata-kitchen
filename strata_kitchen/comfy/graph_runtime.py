@@ -70,7 +70,7 @@ class TargetGraphs:
         # All persistent histories are fixed-size. The graph writes into
         # preallocated KV pools; no append/trim is captured as a Python slice.
         gs=RequestState(position=st.position)
-        gs.delta=dict(st.delta)
+        gs.delta=dict(st.delta);gs.gdn_transposed=st.gdn_transposed
         gs.conv={i:a.clone() for i,a in st.conv.items()}
         gs.ple_conv={i:a.clone() for i,a in st.ple_conv.items()}
         gs.kv_pools=dict(st.kv_pools)
@@ -186,7 +186,7 @@ class TargetGraphs:
             indices=torch.where(torch.isfinite(values),indices,-1)
         self.keep.copy_((indices[:-1]==self.expected).long().cumprod(0).sum()+1)
         for i,(k,val,gate,beta) in gs.trace["gdn_replay"].items():
-            torch.ops.strata_kitchen.gdn_commit_dev(gs.delta[i],k,val,gate,beta,self.keep)
+            torch.ops.strata_kitchen.gdn_commit_dev(gs.delta[i],k,val,gate,beta,self.keep,gs.gdn_transposed)
         # Device-controlled accepted convolution histories. The destinations
         # remain the original fixed buffers across every graph replay.
         for kind,old in (("conv",old_conv),("ple_conv",old_ple)):
@@ -240,7 +240,7 @@ class TargetGraphs:
     def export(self):
         if self.graph_state is None:return
         gs=self.graph_state;st=self.state
-        st.delta=gs.delta;st.conv=gs.conv;st.ple_conv=gs.ple_conv
+        st.delta=gs.delta;st.gdn_transposed=gs.gdn_transposed;st.conv=gs.conv;st.ple_conv=gs.ple_conv
         st.kv_pools=gs.kv_pools
         for i,pool in st.kv_pools.items():
             pool.length=st.position;st.kv[i]=pool.views()

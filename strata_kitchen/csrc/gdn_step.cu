@@ -9,6 +9,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <torch/library.h>
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <cstdint>
 
 namespace {
@@ -122,14 +123,14 @@ void gdn_step_cuda(at::Tensor state, const at::Tensor& q, const at::Tensor& k,
 /* Register-resident recurrence across a bounded token window. Based on
  * Strata q4lite GDN verify/commit design; retains the qualified SM89
  * warp-per-column math. Optional caller-owned prefix snapshots. */
-template<bool Grouped,bool HeadMajor>
+template<bool Grouped,bool HeadMajor,bool Transposed=false>
 __global__ void __launch_bounds__(128,2)
 window(float* state,const float* q,const float* k,const float* v,const float* gate,
        const float* beta,float* out,float* trace,int n,int hk,int hv,bool write_state,const int64_t* keep_dev=nullptr) {
     const int head=blockIdx.x,lane=threadIdx.x,col=blockIdx.y*4+threadIdx.y;
     const int qh=Grouped?head/(hv/hk):head%hk;
-    const int64_t stride=HeadMajor?S:int64_t(hv)*S;
-    const int64_t base=HeadMajor?int64_t(head)*S*S+col:int64_t(head)*S+col;
+    const int64_t stride=Transposed?1:(HeadMajor?S:int64_t(hv)*S);
+    const int64_t base=Transposed?(int64_t(head)*S+col)*S:(HeadMajor?int64_t(head)*S*S+col:int64_t(head)*S+col);
     const int64_t sn=int64_t(hv)*S*S;
     float sr[4];
     #pragma unroll
@@ -162,7 +163,7 @@ window(float* state,const float* q,const float* k,const float* v,const float* ga
 }
 void gdn_window_cuda(at::Tensor state,const at::Tensor& q,const at::Tensor& k,
  const at::Tensor& v,const at::Tensor& gate,const at::Tensor& beta,at::Tensor out,
- at::Tensor trace,bool grouped,bool head_major) {
+ at::Tensor trace,bool grouped,bool head_major,bool transposed) {
     auto dev=state.device();
     for(const auto* a:{&q,&k,&v,&gate,&beta})check(*a,dev);
     check(state,dev);check(out,dev);check(trace,dev);
@@ -182,8 +183,9 @@ void gdn_window_cuda(at::Tensor state,const at::Tensor& q,const at::Tensor& k,
     TORCH_CHECK(prop->major==8&&prop->minor==9,"SM89 required");
     auto stream=c10::cuda::getCurrentCUDAStream(state.get_device());
     dim3 grid(static_cast<unsigned>(hv),S/4),block(32,4);
-    #define W(G,H) window<G,H><<<grid,block,0,stream.stream()>>>(state.data_ptr<float>(),q.data_ptr<float>(),k.data_ptr<float>(),v.data_ptr<float>(),gate.data_ptr<float>(),beta.data_ptr<float>(),out.data_ptr<float>(),trace.numel()?trace.data_ptr<float>():nullptr,int(n),int(hk),int(hv),true)
-    if(grouped){if(head_major){W(true,true);}else{W(true,false);}}else{if(head_major){W(false,true);}else{W(false,false);}}
+    #define W(G,H,T) window<G,H,T><<<grid,block,0,stream.stream()>>>(state.data_ptr<float>(),q.data_ptr<float>(),k.data_ptr<float>(),v.data_ptr<float>(),gate.data_ptr<float>(),beta.data_ptr<float>(),out.data_ptr<float>(),trace.numel()?trace.data_ptr<float>():nullptr,int(n),int(hk),int(hv),true)
+    if(transposed){TORCH_CHECK(!head_major&&!grouped,"Transposed GDN uses tiled heads");W(false,false,true);}
+    else if(grouped){if(head_major){W(true,true,false);}else{W(true,false,false);}}else{if(head_major){W(false,true,false);}else{W(false,false,false);}}
     #undef W
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -193,7 +195,7 @@ void gdn_window_cuda(at::Tensor state,const at::Tensor& q,const at::Tensor& k,
 // Contract follows q4lite gdn_verify / gdn_commit_dev, using our existing
 // SM89 register-resident recurrence and the checkpoint's head pairing.
 void gdn_verify_cuda(const at::Tensor& state,const at::Tensor& q,const at::Tensor& k,
- const at::Tensor& v,const at::Tensor& gate,const at::Tensor& beta,at::Tensor out) {
+ const at::Tensor& v,const at::Tensor& gate,const at::Tensor& beta,at::Tensor out,bool transposed) {
     auto dev=state.device();
     for(const auto* a:{&state,&q,&k,&v,&gate,&beta})check(*a,dev);check(out,dev);
     TORCH_CHECK(state.dim()==3&&state.size(0)==S&&state.size(2)==S&&q.dim()==3&&q.size(2)==S&&q.sizes()==k.sizes(),"Invalid verify shape");
@@ -202,11 +204,13 @@ void gdn_verify_cuda(const at::Tensor& state,const at::Tensor& q,const at::Tenso
     TORCH_CHECK(gate.dim()==2&&gate.size(0)==n&&gate.size(1)==hv&&beta.sizes()==gate.sizes(),"Invalid verify gate");
     for(const auto* a:{&state,&q,&k,&v,&gate,&beta})TORCH_CHECK(!overlaps(out,*a),"Verify output alias");
     c10::cuda::CUDAGuard guard(dev);auto stream=c10::cuda::getCurrentCUDAStream(state.get_device());
-    window<false,false><<<dim3(hv,S/4),dim3(32,4),0,stream.stream()>>>(state.data_ptr<float>(),q.data_ptr<float>(),k.data_ptr<float>(),v.data_ptr<float>(),gate.data_ptr<float>(),beta.data_ptr<float>(),out.data_ptr<float>(),nullptr,n,hk,hv,false);
+    #define VERIFY(T) window<false,false,T><<<dim3(hv,S/4),dim3(32,4),0,stream.stream()>>>(state.data_ptr<float>(),q.data_ptr<float>(),k.data_ptr<float>(),v.data_ptr<float>(),gate.data_ptr<float>(),beta.data_ptr<float>(),out.data_ptr<float>(),nullptr,n,hk,hv,false)
+    if(transposed){VERIFY(true);}else{VERIFY(false);}
+    #undef VERIFY
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 void gdn_commit_cuda(at::Tensor state,const at::Tensor& k,const at::Tensor& v,
- const at::Tensor& gate,const at::Tensor& beta,const at::Tensor& keep) {
+ const at::Tensor& gate,const at::Tensor& beta,const at::Tensor& keep,bool transposed) {
     auto dev=state.device();
     check(state,dev);for(const auto* a:{&k,&v,&gate,&beta})check(*a,dev);
     TORCH_CHECK(keep.device()==dev&&keep.scalar_type()==at::kLong&&keep.is_contiguous()&&keep.numel()==1,"Invalid device keep");
@@ -216,7 +220,9 @@ void gdn_commit_cuda(at::Tensor state,const at::Tensor& k,const at::Tensor& v,
     TORCH_CHECK(gate.dim()==2&&gate.size(0)==n&&gate.size(1)==hv&&beta.sizes()==gate.sizes(),"Invalid commit gate");
     for(const auto* a:{&k,&v,&gate,&beta,&keep})TORCH_CHECK(!overlaps(state,*a),"Commit state alias");
     c10::cuda::CUDAGuard guard(dev);auto stream=c10::cuda::getCurrentCUDAStream(state.get_device());
-    window<false,false><<<dim3(hv,S/4),dim3(32,4),0,stream.stream()>>>(state.data_ptr<float>(),nullptr,k.data_ptr<float>(),v.data_ptr<float>(),gate.data_ptr<float>(),beta.data_ptr<float>(),nullptr,nullptr,n,hk,hv,true,keep.data_ptr<int64_t>());
+    #define COMMIT(T) window<false,false,T><<<dim3(hv,S/4),dim3(32,4),0,stream.stream()>>>(state.data_ptr<float>(),nullptr,k.data_ptr<float>(),v.data_ptr<float>(),gate.data_ptr<float>(),beta.data_ptr<float>(),nullptr,nullptr,n,hk,hv,true,keep.data_ptr<int64_t>())
+    if(transposed){COMMIT(true);}else{COMMIT(false);}
+    #undef COMMIT
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -259,6 +265,39 @@ __global__ void gdn_finish_kernel(const float* x,const float* z,const float* w,f
     float mean=block_sum_128(a*a,scratch)/S;
     out[i]=a*rsqrtf(mean+eps)*w[lane]/(1.f+expf(-z[i]));
 }
+// Native post-op fusion: existing GDN finish + the established Q8_1
+// warp quantizer. Output is retained for diagnostics, and the following
+// projection consumes the already-produced Q8_1 codes.
+__global__ void gdn_finish_quant_kernel(const float* x,const float* z,const float* w,float* out,uint8_t* q,int hv,float eps){
+    int row=blockIdx.x,head=blockIdx.y,lane=threadIdx.x;
+    int64_t i=(int64_t(row)*hv+head)*S+lane;
+    float a=x[i];
+    __shared__ float scratch[4];
+    float mean=block_sum_128(a*a,scratch)/S;
+    float v=a*rsqrtf(mean+eps)*w[lane]/(1.f+expf(-z[i]));
+    out[i]=v;
+    bool finite=__all_sync(0xffffffff,isfinite(v));
+    float maxv=fabsf(v),sum=v;
+    for(int o=16;o;o>>=1){maxv=fmaxf(maxv,__shfl_xor_sync(0xffffffff,maxv,o));sum+=__shfl_xor_sync(0xffffffff,sum,o);}
+    float d=fminf(__fdiv_rn(maxv,127.f),65504.f);
+    float code=finite&&d>0?roundf(__fdiv_rn(v,d)):0.f;
+    uint8_t* dst=q+(i/32)*36;
+    dst[4+(lane&31)]=uint8_t(int(fmaxf(-127.f,fminf(127.f,code))));
+    if((lane&31)==0){
+        float scale=finite?d:__int_as_float(0x7fc00000);
+        float total=finite?fmaxf(-65504.f,fminf(65504.f,sum)):__int_as_float(0x7fc00000);
+        *reinterpret_cast<__half2*>(dst)=__floats2half2_rn(scale,total);
+    }
+}
+void gdn_finish_quant_cuda(const at::Tensor& x,const at::Tensor& z,const at::Tensor& w,at::Tensor out,at::Tensor q,double eps){
+    auto dev=x.device();check(x,dev);check(z,dev);check(w,dev);check(out,dev);
+    TORCH_CHECK(q.is_cuda()&&q.device()==dev&&q.scalar_type()==at::kByte&&q.is_contiguous()&&!q.requires_grad()&&reinterpret_cast<uintptr_t>(q.data_ptr())%4==0,"Invalid GDN Q81 buffer");
+    TORCH_CHECK(x.dim()==3&&x.size(0)>=1&&x.size(0)<=512&&x.size(1)>=1&&x.size(1)<=1024&&x.size(2)==S&&z.sizes()==x.sizes()&&out.sizes()==x.sizes()&&w.dim()==1&&w.size(0)==S&&eps>0&&q.dim()==2&&q.size(0)==x.size(0)&&q.size(1)==x.size(1)*S/32*36,"Invalid GDN fused finish shape");
+    TORCH_CHECK(!overlaps(out,x)&&!overlaps(out,z)&&!overlaps(out,w)&&!overlaps(q,x)&&!overlaps(q,z)&&!overlaps(q,w)&&!overlaps(q,out),"GDN fused finish alias");
+    c10::cuda::CUDAGuard guard(dev);auto st=c10::cuda::getCurrentCUDAStream(x.get_device());
+    gdn_finish_quant_kernel<<<dim3(x.size(0),x.size(1)),128,0,st.stream()>>>(x.data_ptr<float>(),z.data_ptr<float>(),w.data_ptr<float>(),out.data_ptr<float>(),q.data_ptr<uint8_t>(),int(x.size(1)),float(eps));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 void gdn_prepare_cuda(const at::Tensor& x,const at::Tensor& w,const at::Tensor& hist,
                       at::Tensor q,at::Tensor k,at::Tensor v,double eps) {
     auto dev=x.device();
@@ -291,17 +330,19 @@ void gdn_finish_cuda(const at::Tensor& x,const at::Tensor& z,const at::Tensor& w
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(strata_kitchen, m) {
-    m.def("gdn_verify_out(Tensor state, Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(a!) out) -> ()");
-    m.def("gdn_commit_dev(Tensor(a!) state, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor keep) -> ()");
-    m.def("gdn_window_out(Tensor(a!) state, Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(b!) out, Tensor(c!) trace, bool grouped, bool head_major) -> ()");
+    m.def("gdn_verify_out(Tensor state, Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(a!) out, bool transposed=False) -> ()");
+    m.def("gdn_commit_dev(Tensor(a!) state, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor keep, bool transposed=False) -> ()");
+    m.def("gdn_window_out(Tensor(a!) state, Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(b!) out, Tensor(c!) trace, bool grouped, bool head_major, bool transposed=False) -> ()");
     m.def("gdn_prepare_out(Tensor x, Tensor w, Tensor hist, Tensor(a!) q, Tensor(b!) k, Tensor(c!) v, float eps) -> ()");
     m.def("gdn_finish_out(Tensor x, Tensor z, Tensor w, Tensor(a!) out, float eps) -> ()");
+    m.def("gdn_finish_quant_out(Tensor x, Tensor z, Tensor w, Tensor(a!) out, Tensor(b!) q, float eps) -> ()");
     m.def("gdn_step_out(Tensor(a!) state, Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(b!) out, bool grouped, bool head_major) -> ()");
 }
 TORCH_LIBRARY_IMPL(strata_kitchen, CUDA, m) {
     m.impl("gdn_step_out", &gdn_step_cuda);
     m.impl("gdn_prepare_out", &gdn_prepare_cuda);
     m.impl("gdn_finish_out", &gdn_finish_cuda);
+    m.impl("gdn_finish_quant_out", &gdn_finish_quant_cuda);
     m.impl("gdn_verify_out",&gdn_verify_cuda);
     m.impl("gdn_commit_dev",&gdn_commit_cuda);
     m.impl("gdn_window_out", &gdn_window_cuda);
