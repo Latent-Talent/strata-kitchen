@@ -34,7 +34,7 @@ class QualificationFailure(Exception):pass
 def configure(model,name):
     model.mode,model.gdn_mode,model.attention_mode=POLICIES[name]
     model.dense_tile=1;model.fused_gdn=False;model.runtime_optimized=False;model.fused_hc=False;model.reuse_workspace=False;model.fast_routing=False
-    model.strata_router=False;model.tensorcore_q8=False;model.replay_gdn=False;model.native_verify_moe=False
+    model.strata_router=False;model.tensorcore_q8=False;model.replay_gdn=False;model.native_verify_moe=False;model.target_graphs=False
 
 def sync(model):
     if model.compute_device.type=="cuda":torch.cuda.synchronize(model.compute_device)
@@ -151,6 +151,8 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
             return model.draft(*args)
         finally:model.mode=target_mode
     generated=[];stop=None
+    graph=None
+    graph_runs=0;graph_captures=0
     if first in stops:stop=first
     elif max_new==1:generated.append(first)
     else:
@@ -161,87 +163,110 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
         result["draft_seed_seconds"]=perf_counter()-start
         token=first;prev=h[-1:].contiguous();pending_tokens=[];pending_hidden=[]
         segment_start=perf_counter();segment_tokens=0;segment_tried=0;segment_accepted=0
-        while len(generated)<max_new:
-            check()
-            if token in stops:stop=token;break
-            generated.append(token)
-            if len(generated)>=max_new:break
-            start=perf_counter()
-            dt=pending_tokens+[token]
-            dh=torch.cat(pending_hidden+[prev],0) if pending_hidden else prev
-            if draft.position!=target.position-len(pending_tokens):raise QualificationFailure("Draft cache misalignment")
-            dy,dh=draft_call(dt,dh,draft,check)
-            # Only the guaranteed row + refreshed accepted rows are kept
-            # in drafter. Chain extra predictions on a throwaway state.
-            proposed=pick(dy)
-            proposals=[]
-            requested=adaptive_depth(result["rounds"]) if depth=="adaptive" else adaptive_cost_depth(result["rounds"]) if depth=="cost" else depth
-            n=min(requested,max_new-len(generated),model.max_context-target.position-1)
-            # K=1 (or immediate EOS) does not use a speculative chain at all.
-            chain=fork_state(draft,borrow_tail=getattr(model,"replay_gdn",False)) if not optimized or (n>1 and proposed not in stops) else None
-            chain_hidden=dh[-1:].contiguous() if chain is not None else None
-            for j in range(n):
-                proposals.append(proposed)
-                if proposed in stops or j+1==n:break
-                dy,hh=draft_call([proposed],chain_hidden,chain,check)
-                chain_hidden=hh[-1:].contiguous();proposed=pick(dy)
-            del chain,chain_hidden,dy,dh
-            after_draft=perf_counter()
-            window=[token]+proposals
-            if commit=="prefix":saved=begin_trace(target)
-            else:saved=fork_state(target)
-            vy,vh=model(window,target,check,all_logits=True)
-            device_keep=None
-            if commit=="prefix" and getattr(model,"replay_gdn",False):
-                # Strata spec_accept: count the matching leading draft IDs.
-                # Commit recurrent state on-device before the sole readback.
-                values,indices=vy.max(-1)
-                indices=torch.where(torch.isfinite(values),indices,-1)
-                expected=torch.tensor(proposals,device=vy.device,dtype=torch.long)
-                device_keep=(indices[:-1]==expected).long().cumprod(0).sum()+1
-                for i,(k,v,gate,beta) in target.trace.get("gdn_replay",{}).items():
-                    torch.ops.strata_kitchen.gdn_commit_dev(target.delta[i],k,v,gate,beta,device_keep)
-                target.trace["gdn_committed"]=True
-                packed=torch.cat((device_keep.reshape(1),indices)).tolist()
-                if any(j<0 for j in packed[1:]):raise QualificationFailure("Nonfinite logits")
-                argmax=packed[1:]
-            else:argmax=logits_ids(vy)
-            result["target_calls"]+=1;result["target_token_rows"]+=len(window)
-            after_verify=perf_counter()
-            keep=1
-            for j,p in enumerate(proposals):
-                result["draft_tried"]+=1
-                if argmax[j]!=p:break
-                result["draft_accepted"]+=1;keep+=1
-                if p in stops:break
-            if commit=="prefix":
-                commit_prefix(target,saved,window,keep,model.ple_hash.ngram-1,reuse_kv=optimized,device_keep=device_keep)
-                next_token=argmax[keep-1]
-            elif keep<len(window):
-                target=saved
-                y,vh=model(window[:keep],target,check,all_logits=True)
-                next_token=pick(y)
-                result["target_calls"]+=1;result["target_token_rows"]+=keep
-            else:next_token=argmax[keep-1]
-            pending_tokens=[];pending_hidden=[]
-            for j in range(1,keep):
-                p=window[j]
-                if p in stops:stop=p;break
-                generated.append(p)
-                pending_tokens.append(p);pending_hidden.append(vh[j-1:j].contiguous())
-            prev=vh[keep-1:keep].contiguous();token=next_token
-            # Commit copies are ordered on the same stream. The next token
-            # selection waits for them naturally; avoid a device-wide fence.
-            if not getattr(model,"reuse_workspace",False):sync(model)
-            result["rounds"].append({"proposals":proposals,"target_predictions":argmax[:len(proposals)],
-                "kept":keep,"requested_depth":requested,"draft_ms":(after_draft-start)*1000,"verify_ms":(after_verify-after_draft)*1000,
-                "commit_ms":(perf_counter()-after_verify)*1000,"wall_ms":(perf_counter()-start)*1000})
-            del saved,vy,vh
-            if len(generated)-segment_tokens>=128:
-                sync(model);now=perf_counter()
-                result["decode_segments"].append({"generated":len(generated),"tokens":len(generated)-segment_tokens,"seconds":now-segment_start,"tokens_per_second":(len(generated)-segment_tokens)/max(now-segment_start,1e-9),"draft_tried":result["draft_tried"]-segment_tried,"draft_accepted":result["draft_accepted"]-segment_accepted})
-                segment_start=now;segment_tokens=len(generated);segment_tried=result["draft_tried"];segment_accepted=result["draft_accepted"]
-            if stop is not None:break
+        try:
+            while len(generated)<max_new:
+                check()
+                if token in stops:stop=token;break
+                generated.append(token)
+                if len(generated)>=max_new:break
+                start=perf_counter()
+                dt=pending_tokens+[token]
+                dh=torch.cat(pending_hidden+[prev],0) if pending_hidden else prev
+                if draft.position!=target.position-len(pending_tokens):raise QualificationFailure("Draft cache misalignment")
+                dy,dh=draft_call(dt,dh,draft,check)
+                # Only the guaranteed row + refreshed accepted rows are kept
+                # in drafter. Chain extra predictions on a throwaway state.
+                proposed=pick(dy)
+                proposals=[]
+                requested=adaptive_depth(result["rounds"]) if depth=="adaptive" else adaptive_cost_depth(result["rounds"]) if depth=="cost" else depth
+                n=min(requested,max_new-len(generated),model.max_context-target.position-1)
+                # K=1 (or immediate EOS) does not use a speculative chain at all.
+                chain=fork_state(draft,borrow_tail=getattr(model,"replay_gdn",False)) if not optimized or (n>1 and proposed not in stops) else None
+                chain_hidden=dh[-1:].contiguous() if chain is not None else None
+                for j in range(n):
+                    proposals.append(proposed)
+                    if proposed in stops or j+1==n:break
+                    dy,hh=draft_call([proposed],chain_hidden,chain,check)
+                    chain_hidden=hh[-1:].contiguous();proposed=pick(dy)
+                del chain,chain_hidden,dy,dh
+                after_draft=perf_counter()
+                window=[token]+proposals
+                use_graph=(getattr(model,"target_graphs",False) and commit=="prefix" and depth==4
+                           and len(window)==5 and target.position>=model.qsa_budget+4
+                           and target.position+8<=model.max_context)
+                if graph is not None and not use_graph:
+                    graph_runs+=graph.runs;graph_captures+=graph.captures
+                    graph.close();graph=None
+                if use_graph:
+                    if graph is None:
+                        from .graph_runtime import TargetGraphs
+                        graph=TargetGraphs(model,target,5)
+                        graph.__enter__()
+                    argmax,graph_keep,vh=graph.run(window)
+                    saved=vy=None
+                else:
+                    if commit=="prefix":saved=begin_trace(target)
+                    else:saved=fork_state(target)
+                    vy,vh=model(window,target,check,all_logits=True)
+                device_keep=None
+                if not use_graph and commit=="prefix" and getattr(model,"replay_gdn",False):
+                    # Strata spec_accept: count the matching leading draft IDs.
+                    # Commit recurrent state on-device before the sole readback.
+                    values,indices=vy.max(-1)
+                    indices=torch.where(torch.isfinite(values),indices,-1)
+                    expected=torch.tensor(proposals,device=vy.device,dtype=torch.long)
+                    device_keep=(indices[:-1]==expected).long().cumprod(0).sum()+1
+                    for i,(k,v,gate,beta) in target.trace.get("gdn_replay",{}).items():
+                        torch.ops.strata_kitchen.gdn_commit_dev(target.delta[i],k,v,gate,beta,device_keep)
+                    target.trace["gdn_committed"]=True
+                    packed=torch.cat((device_keep.reshape(1),indices)).tolist()
+                    if any(j<0 for j in packed[1:]):raise QualificationFailure("Nonfinite logits")
+                    argmax=packed[1:]
+                elif not use_graph:argmax=logits_ids(vy)
+                result["target_calls"]+=1;result["target_token_rows"]+=len(window)
+                after_verify=perf_counter()
+                keep=1
+                for j,p in enumerate(proposals):
+                    result["draft_tried"]+=1
+                    if argmax[j]!=p:break
+                    result["draft_accepted"]+=1;keep+=1
+                    if p in stops:break
+                if use_graph:
+                    if keep!=graph_keep:raise QualificationFailure("Device/host accepted count mismatch")
+                    next_token=argmax[keep-1]
+                elif commit=="prefix":
+                    commit_prefix(target,saved,window,keep,model.ple_hash.ngram-1,reuse_kv=optimized,device_keep=device_keep)
+                    next_token=argmax[keep-1]
+                elif keep<len(window):
+                    target=saved
+                    y,vh=model(window[:keep],target,check,all_logits=True)
+                    next_token=pick(y)
+                    result["target_calls"]+=1;result["target_token_rows"]+=keep
+                else:next_token=argmax[keep-1]
+                pending_tokens=[];pending_hidden=[]
+                for j in range(1,keep):
+                    p=window[j]
+                    if p in stops:stop=p;break
+                    generated.append(p)
+                    pending_tokens.append(p);pending_hidden.append(vh[j-1:j].contiguous())
+                prev=vh[keep-1:keep].contiguous();token=next_token
+                # Commit copies are ordered on the same stream. The next token
+                # selection waits for them naturally; avoid a device-wide fence.
+                if not getattr(model,"reuse_workspace",False):sync(model)
+                result["rounds"].append({"proposals":proposals,"target_predictions":argmax[:len(proposals)],
+                    "kept":keep,"requested_depth":requested,"draft_ms":(after_draft-start)*1000,"verify_ms":(after_verify-after_draft)*1000,
+                    "commit_ms":(perf_counter()-after_verify)*1000,"wall_ms":(perf_counter()-start)*1000})
+                del saved,vy,vh
+                if len(generated)-segment_tokens>=128:
+                    sync(model);now=perf_counter()
+                    result["decode_segments"].append({"generated":len(generated),"tokens":len(generated)-segment_tokens,"seconds":now-segment_start,"tokens_per_second":(len(generated)-segment_tokens)/max(now-segment_start,1e-9),"draft_tried":result["draft_tried"]-segment_tried,"draft_accepted":result["draft_accepted"]-segment_accepted})
+                    segment_start=now;segment_tokens=len(generated);segment_tried=result["draft_tried"];segment_accepted=result["draft_accepted"]
+                if stop is not None:break
+        finally:
+            if graph is not None:
+                graph_runs+=graph.runs;graph_captures+=graph.captures
+                graph.close()
+    result.update(graph_rounds=graph_runs,graph_captures=graph_captures)
     sync(model);elapsed=perf_counter()-begin;dec=max(0.,elapsed-ttft)
     result.update(generated_ids=generated,stop_id=stop,prefill_seconds=prefill,ttft_seconds=ttft,
         decode_seconds=dec,total_seconds=elapsed,prefill_tokens_per_second=len(ids)/max(prefill,1e-9),

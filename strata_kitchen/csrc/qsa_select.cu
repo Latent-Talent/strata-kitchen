@@ -44,9 +44,10 @@ __device__ __forceinline__ uint32_t order_key(float s) {
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const float* __restrict__ pooled,
                                                                         const float* __restrict__ q_idx,
                                                                         int64_t first,
-                                                                        int64_t max_blocks, float* __restrict__ out) {
+                                                                        int64_t max_blocks, float* __restrict__ out,const int64_t* pos=nullptr) {
     const int64_t qi = blockIdx.y;
-    const int64_t n_kv = first + qi, n_bid = n_kv / R;
+    const int64_t requested=(pos?*pos+1:first)+qi;
+    const int64_t n_kv=requested<1?1:(requested>max_blocks*R+3?max_blocks*R+3:requested), n_bid=n_kv/R;
     const int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5);
     if (b >= n_bid || b >= max_blocks) return;
     const int lane = threadIdx.x & 31;
@@ -69,12 +70,13 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const fl
 
 __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restrict__ scores,
                                                             int64_t first, int64_t max_blocks,
-                                                            int64_t cap, int64_t budget, int64_t* __restrict__ ids, bool* __restrict__ valid) {
+                                                            int64_t cap, int64_t budget, int64_t* __restrict__ ids, bool* __restrict__ valid,const int64_t* pos=nullptr) {
     __shared__ int hist[256];
     __shared__ int s_a[TOPK_T], s_b[TOPK_T];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
-    const int64_t n_kv = first + qi, n_bid = n_kv / R, width = budget;
+    const int64_t requested=(pos?*pos+1:first)+qi;
+    const int64_t n_kv=requested<1?1:(requested>max_blocks*R+3?max_blocks*R+3:requested), n_bid=n_kv/R,width=budget;
     int64_t* out = ids + qi * cap;
     bool* mask = valid + qi * cap;
     const int t = threadIdx.x;
@@ -193,6 +195,24 @@ void select_cuda(const at::Tensor& qi,const at::Tensor& pooled,at::Tensor scores
     block_topk_kernel<<<n,TOPK_T,0,stream.stream()>>>(scores.data_ptr<float>(),first,ng,cap,budget,ids.data_ptr<int64_t>(),valid.data_ptr<bool>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+void select_dev_cuda(const at::Tensor& qi,const at::Tensor& pooled,at::Tensor scores,at::Tensor ids,at::Tensor valid,const at::Tensor& pos,int64_t budget){
+ auto dev=qi.device();
+ for(const auto* a:{&qi,&pooled,&pos})TORCH_CHECK(a->is_cuda()&&a->device()==dev&&a->is_contiguous()&&!a->requires_grad(),"Invalid device QSA input");
+ TORCH_CHECK(qi.scalar_type()==at::kFloat&&pooled.scalar_type()==at::kFloat&&pos.scalar_type()==at::kLong&&pos.numel()==1,"Invalid device QSA dtype");
+ TORCH_CHECK(qi.dim()==3&&qi.size(1)==IDX_HEADS&&qi.size(2)==IDX_DIM&&pooled.dim()==2&&pooled.size(1)==IDX_DIM,"Invalid device QSA geometry");
+ int64_t n=qi.size(0),ng=pooled.size(0),cap=budget+3;
+ TORCH_CHECK(n>=1&&n<=16&&ng>=1&&ng<=8192&&budget>=4&&budget%4==0&&budget<=8188,"Invalid device QSA capacity");
+ TORCH_CHECK(scores.dim()==2&&scores.size(0)==n&&scores.size(1)==ng&&scores.scalar_type()==at::kFloat&&ids.dim()==2&&ids.size(0)==n&&ids.size(1)==cap&&ids.scalar_type()==at::kLong&&valid.sizes()==ids.sizes()&&valid.scalar_type()==at::kBool,"Invalid device QSA output");
+ for(const auto* a:{&scores,&ids,&valid})TORCH_CHECK(a->device()==dev&&a->is_contiguous()&&!a->requires_grad(),"Invalid device QSA storage");
+ auto overlap=[](const at::Tensor& a,const at::Tensor& b){auto x=reinterpret_cast<uintptr_t>(a.data_ptr()),y=reinterpret_cast<uintptr_t>(b.data_ptr());return a.numel()&&b.numel()&&x<y+b.nbytes()&&y<x+a.nbytes();};
+ for(const auto* a:{&qi,&pooled,&pos})for(const auto* z:{&scores,&ids,&valid})TORCH_CHECK(!overlap(*a,*z),"Device QSA overlap");
+ TORCH_CHECK(!overlap(scores,ids)&&!overlap(scores,valid)&&!overlap(ids,valid),"Device QSA output overlap");
+ c10::cuda::CUDAGuard guard(dev);auto st=c10::cuda::getCurrentCUDAStream(qi.get_device());
+ block_scores_kernel<<<dim3((ng+SCORE_WARPS-1)/SCORE_WARPS,n),SCORE_WARPS*32,0,st.stream()>>>(pooled.data_ptr<float>(),qi.data_ptr<float>(),0,ng,scores.data_ptr<float>(),pos.data_ptr<int64_t>());
+ C10_CUDA_KERNEL_LAUNCH_CHECK();
+ block_topk_kernel<<<n,TOPK_T,0,st.stream()>>>(scores.data_ptr<float>(),0,ng,cap,budget,ids.data_ptr<int64_t>(),valid.data_ptr<bool>(),pos.data_ptr<int64_t>());
+ C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-TORCH_LIBRARY_FRAGMENT(strata_kitchen,m){m.def("qsa_select_out(Tensor qi, Tensor pooled, Tensor(a!) scores, Tensor(b!) ids, Tensor(c!) valid, int first, int budget) -> ()");}
-TORCH_LIBRARY_IMPL(strata_kitchen,CUDA,m){m.impl("qsa_select_out",&select_cuda);}
+}
+TORCH_LIBRARY_FRAGMENT(strata_kitchen,m){m.def("qsa_select_dev_out(Tensor qi, Tensor pooled, Tensor(a!) scores, Tensor(b!) ids, Tensor(c!) valid, Tensor pos, int budget) -> ()");m.def("qsa_select_out(Tensor qi, Tensor pooled, Tensor(a!) scores, Tensor(b!) ids, Tensor(c!) valid, int first, int budget) -> ()");}
+TORCH_LIBRARY_IMPL(strata_kitchen,CUDA,m){m.impl("qsa_select_out",&select_cuda);m.impl("qsa_select_dev_out",&select_dev_cuda);}

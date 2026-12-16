@@ -9,7 +9,7 @@ _loaded_path = None
 
 
 def extension_available(operator="moe_combine_out"):
-    if operator not in ("dense_q8_tc_out", "strata_route_out", "strata_bf16_out", "qsa_select_out", "gdn_verify_out", "gdn_commit_dev", "qsa_indexed_out", "hc_norm_out", "hc_mix_out", "hc_combine_out", "moe_combine_out", "gdn_step_out", "packed_gemv_out", "packed_grouped_moe_out", "q81_out", "packed_q81_moe_out", "dense32_out", "gdn_window_out", "gdn_prepare_out", "gdn_finish_out"):
+    if operator not in ("qsa_select_dev_out", "dense_q8_tc_out", "strata_route_out", "strata_bf16_out", "qsa_select_out", "gdn_verify_out", "gdn_commit_dev", "qsa_indexed_out", "hc_norm_out", "hc_mix_out", "hc_combine_out", "moe_combine_out", "gdn_step_out", "packed_gemv_out", "packed_grouped_moe_out", "q81_out", "packed_q81_moe_out", "dense32_out", "gdn_window_out", "gdn_prepare_out", "gdn_finish_out"):
         raise ValueError("Unknown Strata operator")
     return hasattr(torch.ops.strata_kitchen, operator)
 
