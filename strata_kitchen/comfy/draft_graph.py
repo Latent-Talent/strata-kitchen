@@ -81,8 +81,8 @@ class DraftGraph(TargetGraphs):
         v.native_bf16=m.strata_router
         rows=self.table.index_select(0,buf["ids"]).reshape(n,-1,34)
         e=(rows[...,:2].contiguous().view(torch.float16).float()*rows[...,2:].contiguous().view(torch.int8).float()).reshape(n,m.h)
-        hn=rms(buf["hidden"].flatten(1),v.plain("nextn.hnorm.weight"),m.eps).reshape_as(buf["hidden"])
-        en=rms(e,v.plain("nextn.enorm.weight"),m.eps)[:,None,:].expand_as(hn)
+        hn=m.rms(buf["hidden"].flatten(1),v.plain("nextn.hnorm.weight"),m.eps).reshape_as(buf["hidden"])
+        en=m.rms(e,v.plain("nextn.enorm.weight"),m.eps)[:,None,:].expand_as(hn)
         h=v.linear("nextn.eh_proj.weight",torch.cat((en,hn),dim=-1))
         positions=buf["pos"]+buf["steps"]
         rope=rope_factors(positions,m.nrot,m.rope_base,m.rope_factor)
@@ -171,8 +171,8 @@ class DraftGraph(TargetGraphs):
             row=self.table.index_select(0,self.token.clamp(0,m.vocab-1)).reshape(1,-1,34)
             scale=row[...,:2].contiguous().view(torch.float16).float()
             e=(scale*row[...,2:].contiguous().view(torch.int8).float()).reshape(1,m.h)
-            hn=rms(self.hidden.flatten(1),v.plain("nextn.hnorm.weight"),m.eps).reshape_as(self.hidden)
-            en=rms(e,v.plain("nextn.enorm.weight"),m.eps)[:,None,:].expand_as(hn)
+            hn=m.rms(self.hidden.flatten(1),v.plain("nextn.hnorm.weight"),m.eps).reshape_as(self.hidden)
+            en=m.rms(e,v.plain("nextn.enorm.weight"),m.eps)[:,None,:].expand_as(hn)
             h=v.linear("nextn.eh_proj.weight",torch.cat((en,hn),dim=-1))
             positions=self.pos+self.steps
             rope=rope_factors(positions,m.nrot,m.rope_base,m.rope_factor)

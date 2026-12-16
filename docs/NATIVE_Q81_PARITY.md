@@ -12,3 +12,15 @@ four routed tokens rather than one. The FP32 profile is unaffected.
 Failed candidates are retained with the first mismatch location and both
 token IDs; qualification remains strict, no silent fallback.
 CUDA compile and model parity require the existing hardware regression.
+
+## Second correction
+bd2673e3 passed exact graph greedy (56.13 t/s) but MTP diverged at
+output index 25 (62.46 t/s unqualified). The F32 recurrent gate projection
+used different cuBLAS paths for single-row and multi-row execution. It
+now uses the same native upstream-style warp row dot at all widths.
+Quantized-mode RMS and PLE dot reductions have fixed CTA-per-row order
+across eager, verification and draft. FP32 profile remains unchanged.
+On MTP mismatch only, replay the actual verification window on a common
+true prefix with batched and single-row eager operations, saving per-layer
+error and argmax. Exact-token qualification is not relaxed. This is a
+candidate correction, not established hardware parity.

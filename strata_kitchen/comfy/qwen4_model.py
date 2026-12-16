@@ -164,6 +164,13 @@ class SlabView:
             out=a.new_empty(len(a),e.shape[1])
             torch.ops.strata_kitchen.strata_bf16_out(w,a,out)
             return out.reshape(*x.shape[:-1],e.shape[1])
+        if e.fmt=="F32" and self.mode in ("strata_q81","strata_i8") and a.shape[1]%128==0:
+            w=self.plain(name).contiguous()
+            if w.data_ptr()%16:w=w.clone()
+            if a.data_ptr()%16:a=a.clone()
+            out=a.new_empty(len(a),e.shape[1])
+            torch.ops.strata_kitchen.strata_f32_out(w,a,out)
+            return out.reshape(*x.shape[:-1],e.shape[1])
         if e.fmt in ("F32","BF16"):return (a@self.plain(name).T).reshape(*x.shape[:-1],e.shape[1])
         raw=self.raw[e.offset:e.offset+e.size].view(e.shape[1],-1)
         out=torch.empty(a.shape[0],e.shape[1],dtype=torch.float32,device=a.device)
@@ -360,13 +367,21 @@ class Qwen4TextModel(torch.nn.Module):
         ids=self.ple_hash.indices(tokens,history).reshape(-1)
         parts=[self.table.lookup(ids[i:i+4096]) for i in range(0,len(ids),4096)]
         return torch.cat(parts).reshape(len(tokens),self.h).to(self.compute_device)
+    def rms(self,x,w,eps):
+        if self.mode not in ("strata_q81","strata_i8"):return rms(x,w,eps)
+        a=x.reshape(-1,x.shape[-1]).contiguous()
+        weights=w.reshape(-1,x.shape[-1]).contiguous()
+        out=torch.empty_like(a)
+        torch.ops.strata_kitchen.strata_row_rms_out(a,weights,out,eps)
+        return out.reshape_as(x)
+
     def mix(self,v,h,prefix,output=False):
         w=v.plain(prefix+"_norm.weight").view(self.hc,self.h)
         if self.fused_hc:
             norm=torch.empty_like(h)
             torch.ops.strata_kitchen.hc_norm_out(h.contiguous(),w.contiguous(),norm,self.eps)
         else:
-            norm=rms(h,w,self.eps)
+            norm=self.rms(h,w,self.eps)
         flat=norm.flatten(1)
         if output:
             lo=v.linear(prefix+"_down.weight",flat)/self.hc;inject=None
@@ -395,12 +410,16 @@ class Qwen4TextModel(torch.nn.Module):
     def ple(self,v,h,e,state,i):
         key=v.linear("ple_key.weight",e).reshape_as(h)
         value=v.linear("ple_value.weight",e)
-        key=rms(key,v.plain("ple_norm_key.weight").view(self.hc,self.h),self.eps)
-        query=rms(h,v.plain("ple_norm_query.weight").view(self.hc,self.h),self.eps)
-        dot=(key*query).sum(-1)/sqrt(self.h)
+        key=self.rms(key,v.plain("ple_norm_key.weight").view(self.hc,self.h),self.eps)
+        query=self.rms(h,v.plain("ple_norm_query.weight").view(self.hc,self.h),self.eps)
+        if self.mode in ("strata_q81","strata_i8"):
+            dot=key.new_empty(key.shape[:-1])
+            torch.ops.strata_kitchen.strata_row_dot_out(key.flatten(0,1).contiguous(),query.flatten(0,1).contiguous(),dot)
+            dot=dot/sqrt(self.h)
+        else:dot=(key*query).sum(-1)/sqrt(self.h)
         gate=(dot.sign()*dot.abs().clamp_min(1e-6).sqrt()).sigmoid()
         gated=value[:,None,:]*gate[:,:,None]
-        normalized=rms(gated,v.plain("ple_norm_conv.weight").view(self.hc,self.h),self.eps).flatten(1)
+        normalized=self.rms(gated,v.plain("ple_norm_conv.weight").view(self.hc,self.h),self.eps).flatten(1)
         w=v.plain("ple_conv1d.weight")
         self._trace_conv(state,"ple_conv",i,normalized,w,self.ple_dilation)
         conv,state.ple_conv[i]=causal_conv(normalized,w,state.ple_conv.get(i),self.ple_dilation)
@@ -452,7 +471,7 @@ class Qwen4TextModel(torch.nn.Module):
             finished=torch.empty_like(out)
             torch.ops.strata_kitchen.gdn_finish_out(out,z.contiguous(),v.plain("ssm_norm.weight").contiguous(),finished,self.eps)
             out=finished
-        else:out=rms(out,v.plain("ssm_norm.weight"),self.eps)*z.sigmoid()
+        else:out=self.rms(out,v.plain("ssm_norm.weight"),self.eps)*z.sigmoid()
         return v.linear("ssm_out.weight",out.flatten(1))
     def attention(self,v,x,state,i,positions,rope=None):
         t=len(x)
@@ -461,8 +480,8 @@ class Qwen4TextModel(torch.nn.Module):
         q,gate=q[:,:,0,:],q[:,:,1,:]
         k=v.linear("attn_k.weight",x).reshape(t,-1,dim)
         val=v.linear("attn_v.weight",x).reshape_as(k)
-        q=text_rope(rms(q,v.plain("attn_q_norm.weight"),self.eps),positions,self.nrot,self.rope_base,self.rope_factor,rope)
-        k=text_rope(rms(k,v.plain("attn_k_norm.weight"),self.eps),positions,self.nrot,self.rope_base,self.rope_factor,rope)
+        q=text_rope(self.rms(q,v.plain("attn_q_norm.weight"),self.eps),positions,self.nrot,self.rope_base,self.rope_factor,rope)
+        k=text_rope(self.rms(k,v.plain("attn_k_norm.weight"),self.eps),positions,self.nrot,self.rope_base,self.rope_factor,rope)
         if self.pool_kv:
             from .kv_cache import KVCache
             if i not in state.kv_pools:
@@ -482,12 +501,12 @@ class Qwen4TextModel(torch.nn.Module):
             raw=v.linear("indexer.k_proj.weight",x)
             iw=v.plain("indexer.k_norm.weight")
             def pool_norm(mean,pos):
-                return text_rope(rms(mean,iw,self.eps)[:,None,:],pos,self.nrot,self.rope_base,self.rope_factor)[:,0,:]
+                return text_rope(self.rms(mean,iw,self.eps)[:,None,:],pos,self.nrot,self.rope_base,self.rope_factor)[:,0,:]
             origin=state.position+len(x)-len(k)
             state.index[i]=append_index(state.index.get(i),raw,pool_norm,origin)
             if len(k)//4>self.qsa_budget//4:
                 qi=v.linear("indexer.q_proj.weight",x).reshape(t,-1,raw.shape[-1])
-                qi=text_rope(rms(qi,v.plain("indexer.q_norm.weight"),self.eps),positions,self.nrot,self.rope_base,self.rope_factor,rope)
+                qi=text_rope(self.rms(qi,v.plain("indexer.q_norm.weight"),self.eps),positions,self.nrot,self.rope_base,self.rope_factor,rope)
                 y=sparse_attention(q,k,val,qi,state.index[i][1],self.qsa_budget,self.attn_scale or dim**-0.5,self.qsa_query_tile,self.indexed_cuda)
                 return v.linear("attn_output.weight",(y*gate.sigmoid()).flatten(1))
         if len(k)//4>self.qsa_budget//4:
@@ -620,8 +639,8 @@ class Qwen4TextModel(torch.nn.Module):
             if bias is not None or raw.device!=e.device:raise RuntimeError("Invalid MTP input lease")
             v=SlabView(slab,raw,self.mode,self.dense_tile,self.runtime_optimized,state if self.reuse_workspace else None)
             v.native_bf16=self.strata_router;v.tensorcore_q8=self.tensorcore_q8;v.native_verify_moe=self.native_verify_moe
-            hn=rms(previous_hidden.flatten(1),v.plain("nextn.hnorm.weight"),self.eps).reshape_as(previous_hidden)
-            en=rms(e,v.plain("nextn.enorm.weight"),self.eps)[:,None,:].expand_as(hn)
+            hn=self.rms(previous_hidden.flatten(1),v.plain("nextn.hnorm.weight"),self.eps).reshape_as(previous_hidden)
+            en=self.rms(e,v.plain("nextn.enorm.weight"),self.eps)[:,None,:].expand_as(hn)
             h=v.linear("nextn.eh_proj.weight",torch.cat((en,hn),dim=-1))
             if self.runtime_optimized:
                 check()

@@ -225,6 +225,63 @@ void route_cuda(const at::Tensor& gate,const at::Tensor& x,const at::Tensor& sgw
  k_router<<<dim3(33,n),256,0,stream.stream()>>>(gate.data_ptr<float>(),x.data_ptr<float>(),sgw.data_ptr<float>(),256,2048,k,1,logits.data_ptr<float>(),sg.data_ptr<float>(),ids.data_ptr<int64_t>(),weights.data_ptr<float>(),reinterpret_cast<unsigned int*>(ctr.data_ptr<int32_t>()),false,float(scale));
  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+// Fixed per-row FP32 projection, using the upstream router dot layout.
+__global__ void native_f32_proj(const float* w,const float* x,float* out,int rows,int cols){
+    int row=blockIdx.x*8+(threadIdx.x>>5),t=blockIdx.y,lane=threadIdx.x&31;
+    if(row>=rows)return;
+    float v=row_dot_f32(w+size_t(row)*cols,x+size_t(t)*cols,cols,lane,false);
+    if(lane==0)out[size_t(t)*rows+row]=v;
+}
+void f32_proj_cuda(const at::Tensor& w,const at::Tensor& x,at::Tensor out){
+    auto dev=x.device();validate(w,dev,at::kFloat);validate(x,dev,at::kFloat);validate(out,dev,at::kFloat);
+    TORCH_CHECK(w.dim()==2&&x.dim()==2&&w.size(1)==x.size(1)&&x.size(1)>0&&x.size(1)%128==0&&w.size(0)>0&&x.size(0)>0&&x.size(0)<=512&&out.dim()==2&&out.size(0)==x.size(0)&&out.size(1)==w.size(0),"Invalid F32 projection shape");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(w.data_ptr())%16==0&&reinterpret_cast<uintptr_t>(x.data_ptr())%16==0&&!alias(out,w)&&!alias(out,x),"Invalid F32 projection storage");
+    c10::cuda::CUDAGuard guard(dev);auto st=c10::cuda::getCurrentCUDAStream(x.get_device());
+    native_f32_proj<<<dim3((w.size(0)+7)/8,x.size(0)),256,0,st.stream()>>>(w.data_ptr<float>(),x.data_ptr<float>(),out.data_ptr<float>(),int(w.size(0)),int(x.size(1)));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+// One CTA per logical row, independent of token batch width. Used by
+// quantized modes to prevent ATen choosing different reduction trees.
+template<bool RMS>
+__global__ void row_reduce(const float* x,const float* w,float* out,int cols,int weight_rows,float eps){
+    int r=blockIdx.x,tid=threadIdx.x,lane=tid&31,warp=tid>>5;
+    const float* a=x+size_t(r)*cols;
+    const float* b=w+size_t(r%weight_rows)*cols;
+    float v=0.f;
+    for(int j=tid;j<cols;j+=128){
+        if constexpr(RMS)v=fmaf(a[j],a[j],v);
+        else v=fmaf(a[j],b[j],v);
+    }
+    v=warp_sum(v);
+    __shared__ float parts[4],scale;
+    if(lane==0)parts[warp]=v;
+    __syncthreads();
+    if(tid==0){
+        float z=(parts[0]+parts[1])+(parts[2]+parts[3]);
+        if constexpr(RMS)scale=rsqrtf(z/cols+eps);
+        else out[r]=z;
+    }
+    if constexpr(RMS){
+        __syncthreads();
+        for(int j=tid;j<cols;j+=128)out[size_t(r)*cols+j]=(a[j]*scale)*b[j];
+    }
+}
+void row_rms_cuda(const at::Tensor& x,const at::Tensor& w,at::Tensor out,double eps){
+    auto dev=x.device();validate(x,dev,at::kFloat);validate(w,dev,at::kFloat);validate(out,dev,at::kFloat);
+    TORCH_CHECK(x.dim()==2&&w.dim()==2&&x.size(1)>0&&x.size(1)==w.size(1)&&w.size(0)>0&&x.size(0)>0&&x.size(0)%w.size(0)==0&&out.sizes()==x.sizes()&&eps>0,"Invalid row RMS");
+    TORCH_CHECK(!alias(out,x)&&!alias(out,w),"Row RMS output aliases input");
+    c10::cuda::CUDAGuard guard(dev);auto st=c10::cuda::getCurrentCUDAStream(x.get_device());
+    row_reduce<true><<<x.size(0),128,0,st.stream()>>>(x.data_ptr<float>(),w.data_ptr<float>(),out.data_ptr<float>(),int(x.size(1)),int(w.size(0)),float(eps));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+void row_dot_cuda(const at::Tensor& x,const at::Tensor& w,at::Tensor out){
+    auto dev=x.device();validate(x,dev,at::kFloat);validate(w,dev,at::kFloat);validate(out,dev,at::kFloat);
+    TORCH_CHECK(x.dim()==2&&x.sizes()==w.sizes()&&x.size(0)>0&&x.size(1)>0&&out.numel()==x.size(0),"Invalid row dot");
+    TORCH_CHECK(!alias(out,x)&&!alias(out,w),"Row dot output aliases input");
+    c10::cuda::CUDAGuard guard(dev);auto st=c10::cuda::getCurrentCUDAStream(x.get_device());
+    row_reduce<false><<<x.size(0),128,0,st.stream()>>>(x.data_ptr<float>(),w.data_ptr<float>(),out.data_ptr<float>(),int(x.size(1)),int(w.size(0)),0.f);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 void bf16_cuda(const at::Tensor& w,const at::Tensor& x,at::Tensor out){
  auto dev=x.device();validate(w,dev,at::kBFloat16);validate(x,dev,at::kFloat);validate(out,dev,at::kFloat);
  TORCH_CHECK(w.dim()==2&&x.dim()==2&&w.size(1)==x.size(1)&&x.size(1)%256==0&&w.size(0)>0&&x.size(0)>=1&&x.size(0)<=16&&out.dim()==2&&out.size(0)==x.size(0)&&out.size(1)==w.size(0),"Invalid BF16 projection shape");
@@ -240,5 +297,8 @@ void bf16_cuda(const at::Tensor& w,const at::Tensor& x,at::Tensor out){
 TORCH_LIBRARY_FRAGMENT(strata_kitchen,m){
  m.def("strata_route_out(Tensor gate, Tensor x, Tensor sgw, Tensor(a!) logits, Tensor(b!) sg, Tensor(c!) ids, Tensor(d!) weights, Tensor(e!) ctr, float scale) -> ()");
  m.def("strata_bf16_out(Tensor w, Tensor x, Tensor(a!) out) -> ()");
+ m.def("strata_f32_out(Tensor w, Tensor x, Tensor(a!) out) -> ()");
+ m.def("strata_row_rms_out(Tensor x, Tensor w, Tensor(a!) out, float eps) -> ()");
+ m.def("strata_row_dot_out(Tensor x, Tensor w, Tensor(a!) out) -> ()");
 }
-TORCH_LIBRARY_IMPL(strata_kitchen,CUDA,m){m.impl("strata_route_out",&route_cuda);m.impl("strata_bf16_out",&bf16_cuda);}
+TORCH_LIBRARY_IMPL(strata_kitchen,CUDA,m){m.impl("strata_route_out",&route_cuda);m.impl("strata_bf16_out",&bf16_cuda);m.impl("strata_f32_out",&f32_proj_cuda);m.impl("strata_row_rms_out",&row_rms_cuda);m.impl("strata_row_dot_out",&row_dot_cuda);}

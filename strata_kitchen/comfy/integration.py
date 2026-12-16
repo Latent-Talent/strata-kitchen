@@ -7,7 +7,7 @@ import torch
 
 def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,include_fast,temperature,
                     check,save,report,snapshot,profile="native_integration",guard=lambda:None):
-    if not all(extension_available(op) for op in ("qsa_indexed_out","qsa_select_out","qsa_select_dev_out","gdn_verify_out","gdn_commit_dev","strata_route_out","strata_bf16_out","dense_q8_tc_out","vhead_repack_out","vhead_argmax_out")):
+    if not all(extension_available(op) for op in ("qsa_indexed_out","qsa_select_out","qsa_select_dev_out","gdn_verify_out","gdn_commit_dev","strata_route_out","strata_bf16_out","dense_q8_tc_out","vhead_repack_out","vhead_argmax_out","strata_f32_out","strata_row_rms_out","strata_row_dot_out")):
         raise RuntimeError("Rebuild extension for indexed QSA and restart")
     policy(model,"runtime_hc_reuse")
     model.pool_kv=True
@@ -80,6 +80,13 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
                         "actual":b[at] if at<len(b) else None,
                         "reference_length":len(a),"candidate_length":len(b),
                         "reference_stop":ref.get("stop_id"),"candidate_stop":data.get("stop_id")}
+                    save()
+                    if kind=="mtp_4_same":
+                        try:
+                            from .parity_diagnostic import diagnose_window
+                            case["same_prefix_replay"]=diagnose_window(model,t,a,data,at,check)
+                        except Exception as diagnostic_error:
+                            case["same_prefix_replay_error"]=str(diagnostic_error)
                     raise QualificationFailure(f"{kind} differs from eager reference at output index {at}")
                 sync(model);guard();case.update(status="passed",peak_torch_allocated_bytes=int(torch.cuda.max_memory_allocated(model.compute_device)),residency=snapshot())
             except BaseException as exc:
