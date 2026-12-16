@@ -18,3 +18,19 @@ upstream repacked dense weight planes, tree speculation, quantized KV
 cache, GPU-only scheduler or full dedicated prefill pipeline.
 The CPU PLE backing is still a mandatory boundary. SM120-specific
 paths are not portable verbatim to SM89. No launch changes.
+
+## Lossless native weight planes
+ed2e2558 passed all six cases on RTX4090. 98.42 t/s graph greedy
+and 99.61 t/s K6 MTP at 3982 prompt tokens. K6 cost 28.31 ms
+verification and 6.52 ms draft per round. K4 is restored.
+Eligible large dense Q8_0 matrices are now packed directly into
+the native CPU backing slab as 16-row, K32-major code and scale
+planes. Every original byte is retained and checked at assembly.
+The layout uses exactly the original byte count, with no additional
+native allocation or GPU weight copy. Original GGUF stays unchanged.
+Aligned INT8 MMA operand loads and DP4A/FP32 kernels consume planes
+directly. All profiles understand the new layout, including reload
+and eager reference. Original vocabulary and shared GU ABI retained.
+The benchmark reports repacked bytes. Expert banks are unchanged;
+full persistent megakernels and GPU-only scheduling remain outstanding.
+CPU roundtrip and CUDA exact parity tests added; hardware unverified.

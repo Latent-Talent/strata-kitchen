@@ -1051,6 +1051,13 @@ __global__ void dense32_tiled_kernel(const uint8_t* raw,const float* x,const uin
 // the five-level reduction tree matches shfl_down(16,8,4,2,1).
 // A small binary stack avoids retaining 32 partials for every output.
 // Read packed GGUF directly; no expanded matrix or persistent copy.
+// 16-row tiled code and scale planes, with aligned K32 code loads.
+// A tile occupies 16*ng*32 code bytes and 16*ng*2 scale bytes.
+// Same byte count as Q8_0, no extra device allocation.
+__device__ __forceinline__ int64_t q8_plane_block(int row,int k,int ng){
+    return (int64_t(row/16)*ng+k)*16+(row&15);
+}
+template<bool PLANES=false>
 __global__ void dense_i8_exact(const uint8_t* raw,const uint8_t* q,float* out,
                                int rows,int cols,int tokens){
     int lane=threadIdx.x&31,warp=threadIdx.x>>5,g=lane>>2,tig=lane&3;
@@ -1061,8 +1068,11 @@ __global__ void dense_i8_exact(const uint8_t* raw,const uint8_t* q,float* out,
         int start=int(__brev(unsigned(order))>>27);
         float partial[4]={};
         for(int k=start;k<ng;k+=32){
-            const uint8_t* w0=raw+(int64_t(min(r0,rows-1))*ng+k)*34;
-            const uint8_t* w1=raw+(int64_t(min(r1,rows-1))*ng+k)*34;
+            int rr0=min(r0,rows-1),rr1=min(r1,rows-1);
+            int64_t b0idx=PLANES?q8_plane_block(rr0,k,ng):int64_t(rr0)*ng+k;
+            int64_t b1idx=PLANES?q8_plane_block(rr1,k,ng):int64_t(rr1)*ng+k;
+            const uint8_t* w0=raw+b0idx*(PLANES?32:34)+(PLANES?0:2);
+            const uint8_t* w1=raw+b1idx*(PLANES?32:34)+(PLANES?0:2);
             const uint8_t* a=q+(int64_t(min(tt,tokens-1))*ng+k)*36;
             uint32_t b0=tt<tokens?bytes4(a+4+tig*4):0u;
             uint32_t b1=tt<tokens?bytes4(a+20+tig*4):0u;
@@ -1070,9 +1080,19 @@ __global__ void dense_i8_exact(const uint8_t* raw,const uint8_t* q,float* out,
             float d0=__shfl_sync(0xffffffff,dx,2*tig*4);
             float d1=__shfl_sync(0xffffffff,dx,(2*tig+1)*4);
             int d[4]={};
-            expert_mma(d,bytes4(w0+2+tig*4),bytes4(w1+2+tig*4),
-                bytes4(w0+18+tig*4),bytes4(w1+18+tig*4),b0,b1);
-            float dw0=half_at(w0),dw1=half_at(w1);
+            uint32_t a0,a1,a2,a3;
+            if constexpr(PLANES){
+                a0=*reinterpret_cast<const uint32_t*>(w0+tig*4);
+                a1=*reinterpret_cast<const uint32_t*>(w1+tig*4);
+                a2=*reinterpret_cast<const uint32_t*>(w0+16+tig*4);
+                a3=*reinterpret_cast<const uint32_t*>(w1+16+tig*4);
+            }else{
+                a0=bytes4(w0+tig*4);a1=bytes4(w1+tig*4);
+                a2=bytes4(w0+16+tig*4);a3=bytes4(w1+16+tig*4);
+            }
+            expert_mma(d,a0,a1,a2,a3,b0,b1);
+            float dw0=PLANES?half_at(raw+int64_t(rows)*cols+b0idx*2):half_at(w0-2);
+            float dw1=PLANES?half_at(raw+int64_t(rows)*cols+b1idx*2):half_at(w1-2);
             partial[0]=fmaf(dw0*d0,float(d[0]),partial[0]);
             partial[1]=fmaf(dw0*d1,float(d[1]),partial[1]);
             partial[2]=fmaf(dw1*d0,float(d[2]),partial[2]);
@@ -1101,7 +1121,71 @@ void dense_i8_exact_cuda(const at::Tensor& raw,const at::Tensor& q,at::Tensor ou
     TORCH_CHECK(raw.dim()==2&&q.dim()==2&&out.dim()==2&&raw.size(0)>0&&raw.size(1)>0&&raw.size(1)%34==0&&q.size(1)%36==0&&raw.size(1)/34==q.size(1)/36&&q.size(0)>0&&q.size(0)<=512&&out.size(0)==q.size(0)&&out.size(1)==raw.size(0),"Invalid exact dense INT8 geometry");
     TORCH_CHECK(!overlaps(out,raw)&&!overlaps(out,q),"Exact dense INT8 output overlap");
     c10::cuda::CUDAGuard guard(dev);auto st=c10::cuda::getCurrentCUDAStream(raw.get_device());
-    dense_i8_exact<<<dim3((raw.size(0)+63)/64,(q.size(0)+7)/8),128,0,st.stream()>>>(raw.data_ptr<uint8_t>(),q.data_ptr<uint8_t>(),out.data_ptr<float>(),int(raw.size(0)),int(raw.size(1)/34*32),int(q.size(0)));
+    dense_i8_exact<false><<<dim3((raw.size(0)+63)/64,(q.size(0)+7)/8),128,0,st.stream()>>>(raw.data_ptr<uint8_t>(),q.data_ptr<uint8_t>(),out.data_ptr<float>(),int(raw.size(0)),int(raw.size(1)/34*32),int(q.size(0)));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// Exact original DP4A or FP32 reduction, reading the native planes.
+// Every lane visits the same logical K blocks as the original GGUF path.
+template<bool QUANT,int TILE>
+__global__ void q8_planes_kernel(const uint8_t* raw,const float* x,const uint8_t* q,float* out,int rows,int cols,int tokens){
+    int lane=threadIdx.x&31,ng=cols/32;
+    int64_t row=int64_t(blockIdx.x)*4+(threadIdx.x>>5);
+    int t0=blockIdx.y*TILE;
+    if(row>=rows)return;
+    const uint8_t* scales=raw+int64_t(rows)*cols;
+    float acc[TILE]={};
+    if constexpr(QUANT){
+        for(int k=lane;k<ng;k+=32){
+            int64_t b=q8_plane_block(int(row),k,ng);
+            const uint32_t* w=reinterpret_cast<const uint32_t*>(raw+b*32);
+            float d=half_at(scales+b*2);
+            uint32_t codes[8];
+            #pragma unroll
+            for(int j=0;j<8;++j)codes[j]=w[j];
+            #pragma unroll
+            for(int t=0;t<TILE;++t)if(t0+t<tokens){
+                const uint8_t* y=q+(int64_t(t0+t)*ng+k)*36;
+                int dot=0;
+                #pragma unroll
+                for(int j=0;j<8;++j)dot=__dp4a(int(codes[j]),int(bytes4(y+4+j*4)),dot);
+                acc[t]+=d*half_at(y)*dot;
+            }
+        }
+    }else{
+        for(int k=0;k<ng;++k){
+            int64_t b=q8_plane_block(int(row),k,ng);
+            float w=half_at(scales+b*2)*float(int8_t(raw[b*32+lane]));
+            #pragma unroll
+            for(int t=0;t<TILE;++t)if(t0+t<tokens)acc[t]=fmaf(w,x[int64_t(t0+t)*cols+k*32+lane],acc[t]);
+        }
+    }
+    #pragma unroll
+    for(int t=0;t<TILE;++t){
+        for(int d=16;d;d>>=1)acc[t]+=__shfl_down_sync(0xffffffff,acc[t],d);
+        if(lane==0&&t0+t<tokens)out[int64_t(t0+t)*rows+row]=acc[t];
+    }
+}
+void q8_planes_cuda(const at::Tensor& raw,const at::Tensor& x,at::Tensor out,const c10::optional<at::Tensor>& q,int64_t tile,bool mma){
+    auto dev=raw.device();check(raw,dev,at::kByte);check(x,dev,at::kFloat);check(out,dev,at::kFloat);
+    TORCH_CHECK(raw.dim()==2&&x.dim()==2&&out.dim()==2&&raw.size(0)>0&&raw.size(0)%16==0&&x.size(0)>0&&x.size(0)<=512&&x.size(1)>0&&x.size(1)%32==0&&raw.size(1)==x.size(1)/32*34&&out.size(0)==x.size(0)&&out.size(1)==raw.size(0)&&(tile==1||tile==2||tile==4||tile==8),"Invalid Q8 plane geometry");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(raw.data_ptr())%4==0&&!overlaps(out,raw)&&!overlaps(out,x),"Invalid Q8 plane storage");
+    if(q.has_value()){
+        check(*q,dev,at::kByte);
+        TORCH_CHECK(q->dim()==2&&q->size(0)==x.size(0)&&q->size(1)==x.size(1)/32*36&&!overlaps(out,*q),"Invalid Q8 plane Q81 input");
+    }
+    TORCH_CHECK(!mma||q.has_value(),"INT8 MMA requires Q81 activations");
+    c10::cuda::CUDAGuard guard(dev);auto st=c10::cuda::getCurrentCUDAStream(raw.get_device());
+    int r=raw.size(0),c=x.size(1),n=x.size(0);
+    if(mma){
+        dense_i8_exact<true><<<dim3((r+63)/64,(n+7)/8),128,0,st.stream()>>>(raw.data_ptr<uint8_t>(),q->data_ptr<uint8_t>(),out.data_ptr<float>(),r,c,n);
+    }else{
+        #define PLANE(Q,T) q8_planes_kernel<Q,T><<<dim3((r+3)/4,(n+T-1)/T),128,0,st.stream()>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),q.has_value()?q->data_ptr<uint8_t>():nullptr,out.data_ptr<float>(),r,c,n)
+        #define TILES(Q) if(tile==1){PLANE(Q,1);}else if(tile==2){PLANE(Q,2);}else if(tile==4){PLANE(Q,4);}else{PLANE(Q,8);}
+        if(q.has_value()){TILES(true);}else{TILES(false);}
+        #undef TILES
+        #undef PLANE
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1245,6 +1329,7 @@ void dense32_out_cuda(const at::Tensor& raw,const at::Tensor& x,at::Tensor out,
 TORCH_LIBRARY_FRAGMENT(strata_kitchen,m) {
     m.def("dense_q8_tc_out(Tensor raw, Tensor q, Tensor(a!) out) -> ()");
     m.def("dense_i8_exact_out(Tensor raw, Tensor q, Tensor(a!) out) -> ()");
+    m.def("dense_q8_planes_out(Tensor raw, Tensor x, Tensor(a!) out, Tensor? q, int tile=1, bool mma=False) -> ()");
     m.def("shared_gu_pair_out(Tensor gate, Tensor up, Tensor q, Tensor(a!) a, Tensor(b!) b) -> ()");
     m.def("dense32_out(Tensor raw, Tensor x, Tensor(a!) out, Tensor? q, int fmt, int tile=1) -> ()");
     m.def("packed_gemv_out(Tensor raw, Tensor x, Tensor(a!) out, int format) -> ()");
@@ -1256,6 +1341,7 @@ TORCH_LIBRARY_IMPL(strata_kitchen,CUDA,m) {
     m.impl("packed_gemv_out",&packed_gemv_out_cuda);
     m.impl("dense_q8_tc_out",&dense_q8_tc_cuda);
     m.impl("dense_i8_exact_out",&dense_i8_exact_cuda);
+    m.impl("dense_q8_planes_out",&q8_planes_cuda);
     m.impl("shared_gu_pair_out",&shared_gu_pair_cuda);
     m.impl("dense32_out",&dense32_out_cuda);
     m.impl("packed_grouped_moe_out",&packed_grouped_moe_out_cuda);

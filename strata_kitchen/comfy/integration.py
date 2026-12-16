@@ -7,7 +7,7 @@ import torch
 
 def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,include_fast,temperature,
                     check,save,report,snapshot,profile="native_integration",guard=lambda:None):
-    if not all(extension_available(op) for op in ("qsa_indexed_out","qsa_select_out","qsa_select_dev_out","gdn_verify_out","gdn_commit_dev","strata_route_out","strata_bf16_out","dense_q8_tc_out","vhead_repack_out","vhead_argmax_out","strata_f32_out","strata_row_rms_out","strata_row_dot_out","dense_i8_exact_out","shared_gu_pair_out","gdn_finish_quant_out")):
+    if not all(extension_available(op) for op in ("qsa_indexed_out","qsa_select_out","qsa_select_dev_out","gdn_verify_out","gdn_commit_dev","strata_route_out","strata_bf16_out","dense_q8_tc_out","vhead_repack_out","vhead_argmax_out","strata_f32_out","strata_row_rms_out","strata_row_dot_out","dense_i8_exact_out","shared_gu_pair_out","gdn_finish_quant_out","dense_q8_planes_out")):
         raise RuntimeError("Rebuild extension for indexed QSA and restart")
     policy(model,"runtime_hc_reuse")
     model.pool_kv=True
@@ -38,7 +38,8 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
     summary=report["autonomous"]
     summary['tensorcore_qsa']=model.tensorcore_qsa
     summary['activation_mode']=native_mode
-    if native_mode=='strata_i8':summary['selected_target']+='+hybrid_native_gu_q81+wide_dense_tile+q81_reuse+long_k6+exact_dense_i8+shared_gu_pair+coalesced_gdn+gdn_finish_q81'
+    summary['repacked_q8_bytes']=sum(e.size for slab in model.blocks for e in slab.entries.values() if e.layout=='q8_planes16')
+    if native_mode=='strata_i8':summary['selected_target']+='+hybrid_native_gu_q81+wide_dense_tile+q81_reuse+long_k4+q8_planes16+exact_dense_i8+shared_gu_pair+coalesced_gdn+gdn_finish_q81'
     if native_mode!='fp32':summary['selected_target']=summary['selected_target'].replace('strata_bitplane_fp32','strata_bitplane_q81')+'+'+native_mode
     if model.tensorcore_qsa:summary['selected_target']+='+strata_tf32_qsa'
     rendered,ids=encode_chat(tokenizer,prompt)
@@ -56,7 +57,7 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
         if len(t)+budget>model.max_context:raise ValueError("Context limit exceeded")
         item={"prompt":text,"rendered_prompt":r,"prompt_ids":t,"prompt_tokens":len(t),"requested_output":budget,"runs":[]}
         report["prompt_benchmarks"].append(item)
-        depth=6 if native_mode=="strata_i8" and len(t)>=model.qsa_budget+4 else 4
+        depth=4 # K6 regressed sustained MTP on the RTX4090.
         item["speculative_depth"]=depth
         for kind in ("greedy","greedy_graph",f"mtp_{depth}_same"):
             check()

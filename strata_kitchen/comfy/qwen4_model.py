@@ -16,6 +16,7 @@ from ..checkpoint import metadata,spec_for,raw_rows
 from ..checkpoint_rows import PhysicalRows,decode_rows,ROW_BYTES
 from ..ple import PLEHash
 from ..dense32 import dense_out
+from ..q8_layout import pack_q8_planes
 from ..routed import grouped_out,workspace
 from ..q81 import q81_out,q81_workspace,q81_moe_out
 from ..gdn import gdn_step_out
@@ -70,6 +71,7 @@ class Entry:
     size:int
     fmt:str
     shape:tuple
+    layout:str='gguf'
 
 def entries_for(ckpt,index):
     prefix=f"blk.{index}." if index is not None else ""
@@ -88,7 +90,10 @@ def entries_for(ckpt,index):
         elif size!=int(np.prod(shape))*(4 if fmt=="F32" else 2):
             raise ValueError("Invalid plain tensor "+name)
         offset=align(offset)
-        entries[name.removeprefix(prefix)]=Entry(name,offset,size,fmt,shape)
+        # Repack large dense Q8 projections only. Output/head and paired
+        # shared GU keep their existing ABI; expert banks are unchanged.
+        planes=(index is not None and fmt=='Q8_0' and shape[0]%1024==0 and shape[1]>=2048 and shape[1]%16==0 and not name.endswith(('ffn_gate_shexp.weight','ffn_up_shexp.weight')))
+        entries[name.removeprefix(prefix)]=Entry(name,offset,size,fmt,shape,'q8_planes16' if planes else 'gguf')
         offset+=size
     spec=None;expert_offset=None
     if index is not None:
@@ -108,7 +113,9 @@ class LayerSlab(torch.nn.Module):
         dest=raw.numpy().reshape(-1)
         for e in self.entries.values():
             source=ckpt.tensors[e.name].data.view(np.uint8).reshape(-1)
-            np.copyto(dest[e.offset:e.offset+e.size],source)
+            target=dest[e.offset:e.offset+e.size]
+            if e.layout=='q8_planes16':pack_q8_planes(source,target,e.shape[1],e.shape[0])
+            else:np.copyto(target,source)
         if self.spec is not None:
             spec,(g,u,d,_)=spec_for(ckpt.tensors,index)
             bank=dest[self.expert_offset:self.expert_offset+spec.experts*spec.stride].reshape(spec.experts,spec.stride)
@@ -179,7 +186,11 @@ class SlabView:
         q=None
         if self.mode in ("all_q81","strata_q81","strata_i8") or (self.mode in ("fast","group32","fused8","fused16") and (e.shape[1]>=65536 or (len(a)>=4 and e.size>=8*MIB))):
             q=self.activation_codes(x,a)
-        if self.mode=="strata_i8" and e.fmt=="Q8_0" and q is not None and 5<=len(a)<=512 and 2048<=e.shape[1]<65536 and e.shape[0]%1024==0:
+        if e.layout=="q8_planes16":
+            tile=8 if 5<=len(a)<=8 else self.dense_tile
+            mma=self.mode=="strata_i8" and q is not None and 5<=len(a)<=512
+            torch.ops.strata_kitchen.dense_q8_planes_out(raw,a,out,q,tile,mma)
+        elif self.mode=="strata_i8" and e.fmt=="Q8_0" and q is not None and 5<=len(a)<=512 and 2048<=e.shape[1]<65536 and e.shape[0]%1024==0:
             torch.ops.strata_kitchen.dense_i8_exact_out(raw,q,out)
         elif self.tensorcore_q8 and e.fmt=="Q8_0" and q is not None and 8<=len(a)<=512 and e.shape[1]<65536:
             torch.ops.strata_kitchen.dense_q8_tc_out(raw,q,out)
