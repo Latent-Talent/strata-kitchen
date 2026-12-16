@@ -199,7 +199,14 @@ namespace tc_score {
 constexpr int D=128, HEADS=4, R=4, ROWS=32, WARPS=2, STRIDE=36, COMBINE=68;
 __device__ __forceinline__ float tf32(float x){
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint32_t y;asm("cvt.rn.tf32.f32 %0, %1;":"=r"(y):"f"(x));return __uint_as_float(y);
+    // SM89 supports TF32 MMA but not cvt.rn.tf32.f32 (SM90+).
+    // Round the FP32 significand to 10 fraction bits, ties to even.
+    uint32_t bits=__float_as_uint(x);
+    if ((bits & 0x7f800000u)==0x7f800000u) {
+        return (bits & 0x007fffffu) ? __uint_as_float(bits | 0x00400000u) : x;
+    }
+    bits += 0x00000fffu + ((bits >> 13) & 1u);
+    return __uint_as_float(bits & 0xffffe000u);
 #else
     return x;
 #endif
@@ -212,12 +219,12 @@ struct TileC { float x[4]={0.0f,0.0f,0.0f,0.0f}; };
 __device__ __forceinline__ void load_a(TileA& a,const float* p) {
     const float* src=p+(threadIdx.x%16)*STRIDE+(threadIdx.x/16)*4;
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.b16 {%0,%1,%2,%3}, [%4];"
-        : "=r"(a.x[0]),"=r"(a.x[1]),"=r"(a.x[2]),"=r"(a.x[3]):"l"(src));
+        : "=r"(a.x[0]),"=r"(a.x[1]),"=r"(a.x[2]),"=r"(a.x[3]):"l"(__cvta_generic_to_shared(src)));
 }
 __device__ __forceinline__ void load_b(TileB& b,const float* p) {
     const float* src=p+(threadIdx.x%8)*STRIDE+((threadIdx.x/8)*4)%8;
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.b16 {%0,%1}, [%2];"
-        : "=r"(b.x[0]),"=r"(b.x[1]):"l"(src));
+        : "=r"(b.x[0]),"=r"(b.x[1]):"l"(__cvta_generic_to_shared(src)));
 }
 __device__ __forceinline__ void mma(TileC& c,const TileA& a,const TileB& b) {
     // Inputs were explicitly rounded to TF32 in the shared tile.
