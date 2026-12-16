@@ -289,6 +289,8 @@ def run_model(output_dir,model_path,iterations=50,repeats=3,include_fused=False,
                 report["final_native"]=_snapshot(patcher,device)
             except Exception as exc:
                 report.update(status="failed",cleanup_error=str(exc));log.exception("Native model cleanup failed")
+        from .console_results import log_best
+        log_best(report)
         report["finished_utc"]=_now();save()
         log.warning("Strata actual model %s: %s",report["status"],path)
     return path,report

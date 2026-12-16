@@ -133,6 +133,7 @@ class SlabView:
         self.dense_tile=dense_tile
         self.reuse_q81=reuse_q81
         self.scratch=scratch
+        self.native_bf16=False
         self._q81_source=None
         self._q81_codes=None
 
@@ -156,6 +157,11 @@ class SlabView:
         if len(e.shape)==1:return x@self.plain(name)
         if len(e.shape)!=2 or x.shape[-1]!=e.shape[0]:raise ValueError("Invalid projection "+name)
         a=x.float().reshape(-1,e.shape[0]).contiguous()
+        if e.fmt=="BF16" and self.native_bf16 and len(a)<=16 and a.shape[1]%256==0 and e.offset%16==0:
+            w=self.raw[e.offset:e.offset+e.size].view(torch.bfloat16).reshape(e.shape[1],e.shape[0])
+            out=a.new_empty(len(a),e.shape[1])
+            torch.ops.strata_kitchen.strata_bf16_out(w,a,out)
+            return out.reshape(*x.shape[:-1],e.shape[1])
         if e.fmt in ("F32","BF16"):return (a@self.plain(name).T).reshape(*x.shape[:-1],e.shape[1])
         raw=self.raw[e.offset:e.offset+e.size].view(e.shape[1],-1)
         out=torch.empty(a.shape[0],e.shape[1],dtype=torch.float32,device=a.device)
@@ -227,6 +233,7 @@ class Qwen4TextModel(torch.nn.Module):
         self.fused_hc=False
         self.reuse_workspace=False
         self.fast_routing=False
+        self.strata_router=False
         self.profile_callback=None
         if ckpt.architecture!="qwen4exp" or ckpt.nextn_predict_layers!=1:raise ValueError("Expected qwen4exp with one MTP block")
         reader=ckpt.readers[0];prefix=ckpt.architecture+"."
@@ -486,6 +493,19 @@ class Qwen4TextModel(torch.nn.Module):
                         scale=self.attn_scale or dim**-0.5)[0].transpose(0,1)
         return v.linear("attn_output.weight",(y.float()*gate.sigmoid()).flatten(1))
     def ffn(self,v,x):
+        if self.strata_router and len(x)<=16:
+            a=x.contiguous()
+            gate=v.plain("ffn_gate_inp.weight")
+            sgw=v.plain("ffn_gate_inp_shexp.weight")
+            if gate.data_ptr()%16 or sgw.data_ptr()%16:
+                gate=gate.clone();sgw=sgw.clone()
+            logits=a.new_empty(len(a),256);sg=a.new_empty(len(a))
+            ids=torch.empty((len(a),self.k),device=a.device,dtype=torch.long)
+            score=a.new_empty(len(a),self.k);ctr=torch.empty(len(a),device=a.device,dtype=torch.int32)
+            torch.ops.strata_kitchen.strata_route_out(gate,a,sgw,logits,sg,ids,score,ctr,self.route_scale)
+            routed=v.expert(a,ids,score)
+            shared=v.linear("ffn_down_shexp.weight",F.silu(v.linear("ffn_gate_shexp.weight",a))*v.linear("ffn_up_shexp.weight",a))
+            return routed+shared*sg.sigmoid()[:,None]
         logits=v.linear("ffn_gate_inp.weight",x)
         if self.fast_routing:
             score,ids=logits.topk(self.k,dim=-1)
@@ -501,6 +521,7 @@ class Qwen4TextModel(torch.nn.Module):
 
     def _block_view(self,v,h,state,i,positions,ple=None,rope=None):
         """Execute with an already acquired native slab; no lease escapes."""
+        v.native_bf16=self.strata_router
         if ple is not None:
             h=self.ple(v,h,ple,state,i)
             self._mark("ple_done")
@@ -532,6 +553,7 @@ class Qwen4TextModel(torch.nn.Module):
         with ops.CastBiasWeightContext(slab.bank,input=None,dtype=torch.uint8,device=h.device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
             if bias is not None or raw.device!=h.device:raise RuntimeError("Invalid output mixer lease")
             v=SlabView(slab,raw,self.mode,self.dense_tile)
+            v.native_bf16=self.strata_router
             x,_=self.mix(v,h,"nextn.hc_head" if mtp else "output_hc",output=True)
             if not mtp:out=v.linear("output.weight",x)
             del v,raw
@@ -576,6 +598,7 @@ class Qwen4TextModel(torch.nn.Module):
         with ops.CastBiasWeightContext(slab.bank,input=None,dtype=torch.uint8,device=e.device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
             if bias is not None or raw.device!=e.device:raise RuntimeError("Invalid MTP input lease")
             v=SlabView(slab,raw,self.mode,self.dense_tile,self.runtime_optimized,state if self.reuse_workspace else None)
+            v.native_bf16=self.strata_router
             hn=rms(previous_hidden.flatten(1),v.plain("nextn.hnorm.weight"),self.eps).reshape_as(previous_hidden)
             en=rms(e,v.plain("nextn.enorm.weight"),self.eps)[:,None,:].expand_as(hn)
             h=v.linear("nextn.eh_proj.weight",torch.cat((en,hn),dim=-1))
