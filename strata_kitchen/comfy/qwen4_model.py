@@ -248,7 +248,11 @@ class SlabView:
                 # measured multirow path regressed; retain qualified
                 # unfused MMA for batched verification/prefill.
                 sub=(256 if t<4 else 128) if self.mode=='strata_i8' else 64
-            q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq,group32=True,fused_subwarp=sub,tiled=self.slab.tiled_experts)
+            # The fused HC mix produced these codes from this exact tensor.
+            # Do not re-quantize or copy to the otherwise unused scratch xq.
+            prequantized=self.reuse_q81 and self.mode=="strata_i8" and self._q81_source is x
+            if prequantized:xq=self._q81_codes
+            q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq,group32=True,fused_subwarp=sub,tiled=self.slab.tiled_experts,prequantized=prequantized)
             # The shared expert immediately consumes the same input.
             # Reuse codes written by the routed kernel instead of
             # launching a second activation quantizer. This view's
@@ -422,12 +426,20 @@ class Qwen4TextModel(torch.nn.Module):
 
     def mix(self,v,h,prefix,output=False):
         w=v.plain(prefix+"_norm.weight").view(self.hc,self.h)
+        quant=self.mode=="strata_i8" and v.reuse_q81
+        codes=None
+        down=prefix+("_down.weight" if output else "_down_inject.weight")
         if self.fused_hc:
             norm=torch.empty_like(h)
-            torch.ops.strata_kitchen.hc_norm_out(h.contiguous(),w.contiguous(),norm,self.eps)
+            if quant and v.slab.entries[down].fmt in ("Q8_0","Q4_0","IQ4_NL"):
+                codes=torch.empty(len(h),self.h*self.hc//32*36,device=h.device,dtype=torch.uint8)
+                torch.ops.strata_kitchen.hc_norm_quant_out(h.contiguous(),w.contiguous(),norm,codes,self.eps)
+            else:
+                torch.ops.strata_kitchen.hc_norm_out(h.contiguous(),w.contiguous(),norm,self.eps)
         else:
             norm=self.rms(h,w,self.eps)
         flat=norm.flatten(1)
+        if codes is not None:v._q81_source=flat;v._q81_codes=codes
         if output:
             lo=v.linear(prefix+"_down.weight",flat)/self.hc;inject=None
         else:
@@ -436,7 +448,12 @@ class Qwen4TextModel(torch.nn.Module):
         gate=v.linear(prefix+"_up.weight",F.silu(lo)).reshape_as(norm)
         if self.fused_hc:
             mixed=h.new_empty(len(h),self.h)
-            torch.ops.strata_kitchen.hc_mix_out(norm,gate.contiguous(),mixed)
+            if quant:
+                codes=torch.empty(len(h),self.h//32*36,device=h.device,dtype=torch.uint8)
+                torch.ops.strata_kitchen.hc_mix_quant_out(norm,gate.contiguous(),mixed,codes)
+                v._q81_source=mixed;v._q81_codes=codes
+            else:
+                torch.ops.strata_kitchen.hc_mix_out(norm,gate.contiguous(),mixed)
             return mixed,inject
         return (norm*gate.sigmoid()).mean(1),inject
     def combine(self,h,y,inj):

@@ -852,7 +852,7 @@ __global__ void grouped_gu_quant_warp(const uint8_t* raw,const uint8_t* x,const 
 
 void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at::Tensor& ids,
                         const at::Tensor& scores,at::Tensor plan,at::Tensor mid,at::Tensor parts,at::Tensor out,at::Tensor xq,at::Tensor hq,
-                        int64_t gu_fmt,int64_t down_fmt,int64_t tile,bool group32,int64_t fused_subwarp,bool tiled) {
+                        int64_t gu_fmt,int64_t down_fmt,int64_t tile,bool group32,int64_t fused_subwarp,bool tiled,bool prequantized) {
     TORCH_CHECK(!tiled||fused_subwarp==64||fused_subwarp==128||fused_subwarp==256,"Tiled experts require native Q81 mode");
     const auto dev=raw.device();
     check(raw,dev,at::kByte);check(x,dev,at::kFloat);check(ids,dev,at::kLong);
@@ -887,7 +887,7 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
     const dim3 ggrid(static_cast<unsigned>((f+3)/4),cap),dgrid(static_cast<unsigned>((h+3)/4),cap);
     build_groups<<<1,256,0,stream>>>(ids.data_ptr<int64_t>(),plan.data_ptr<int32_t>(),int(e),int(t*k),fused_subwarp?hq.data_ptr<uint8_t>():nullptr,int(f/32*36));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    launch_q81(x.data_ptr<float>(),xq.data_ptr<uint8_t>(),t,h,nullptr,0,stream);
+    if(!prequantized)launch_q81(x.data_ptr<float>(),xq.data_ptr<uint8_t>(),t,h,nullptr,0,stream);
     #define GU(F,B,TILE,GROUP32) grouped_q81<F,B,TILE,true,GROUP32><<<ggrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off)
     #define DOWN(F,B,TILE,GROUP32) grouped_q81<F,B,TILE,false,GROUP32><<<dgrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),hq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off)
     #define RUN(TILE,GROUP32) if(gu_fmt==0) {GU(0,144,TILE,GROUP32);} else if(gu_fmt==1) {GU(1,136,TILE,GROUP32);} else if(gu_fmt==2) {GU(2,110,TILE,GROUP32);} else {GU(3,144,TILE,GROUP32);} \
@@ -1341,7 +1341,7 @@ TORCH_LIBRARY_FRAGMENT(strata_kitchen,m) {
     m.def("dense32_out(Tensor raw, Tensor x, Tensor(a!) out, Tensor? q, int fmt, int tile=1) -> ()");
     m.def("packed_gemv_out(Tensor raw, Tensor x, Tensor(a!) out, int format) -> ()");
     m.def("q81_out(Tensor x, Tensor(a!) q) -> ()");
-    m.def("packed_q81_moe_out(Tensor raw, Tensor x, Tensor ids, Tensor scores, Tensor(a!) plan, Tensor(b!) mid, Tensor(c!) parts, Tensor(d!) out, Tensor(e!) xq, Tensor(f!) hq, int gu_fmt, int down_fmt, int tile, bool group32=False, int fused_subwarp=0, bool tiled=False) -> ()");
+    m.def("packed_q81_moe_out(Tensor raw, Tensor x, Tensor ids, Tensor scores, Tensor(a!) plan, Tensor(b!) mid, Tensor(c!) parts, Tensor(d!) out, Tensor(e!) xq, Tensor(f!) hq, int gu_fmt, int down_fmt, int tile, bool group32=False, int fused_subwarp=0, bool tiled=False, bool prequantized=False) -> ()");
     m.def("packed_grouped_moe_out(Tensor raw, Tensor x, Tensor ids, Tensor scores, Tensor(a!) plan, Tensor(b!) mid, Tensor(c!) parts, Tensor(d!) out, int gu_fmt, int down_fmt, int tile, bool tiled=False) -> ()");
 }
 TORCH_LIBRARY_IMPL(strata_kitchen,CUDA,m) {

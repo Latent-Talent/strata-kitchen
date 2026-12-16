@@ -7,7 +7,7 @@ import torch
 
 def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,include_fast,temperature,
                     check,save,report,snapshot,profile="native_integration",guard=lambda:None):
-    if not all(extension_available(op) for op in ("qsa_indexed_out","qsa_select_out","qsa_select_dev_out","gdn_verify_out","gdn_commit_dev","strata_route_out","strata_bf16_out","dense_q8_tc_out","vhead_repack_out","vhead_argmax_out","strata_f32_out","strata_row_rms_out","strata_row_dot_out","dense_i8_exact_out","shared_gu_pair_out","gdn_finish_quant_out","dense_q8_planes_out")):
+    if not all(extension_available(op) for op in ("qsa_indexed_out","qsa_select_out","qsa_select_dev_out","gdn_verify_out","gdn_commit_dev","strata_route_out","strata_bf16_out","dense_q8_tc_out","vhead_repack_out","vhead_argmax_out","strata_f32_out","strata_row_rms_out","strata_row_dot_out","dense_i8_exact_out","shared_gu_pair_out","gdn_finish_quant_out","dense_q8_planes_out","hc_norm_quant_out","hc_mix_quant_out")):
         raise RuntimeError("Rebuild extension for indexed QSA and restart")
     policy(model,"runtime_hc_reuse")
     model.pool_kv=True
@@ -40,7 +40,7 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
     summary['activation_mode']=native_mode
     summary['repacked_expert_bytes']=sum(slab.spec.experts*slab.spec.stride for slab in model.blocks if slab.tiled_experts)
     summary['repacked_q8_bytes']=sum(e.size for slab in model.blocks for e in slab.entries.values() if e.layout=='q8_planes16')
-    if native_mode=='strata_i8':summary['selected_target']+='+hybrid_native_gu_q81+wide_dense_tile+q81_reuse+long_k4+q8_planes16+expert_tiles16+exact_dense_i8+shared_gu_pair+coalesced_gdn+gdn_finish_q81'
+    if native_mode=='strata_i8':summary['selected_target']+='+hybrid_native_gu_q81+wide_dense_tile+q81_reuse+long_k4+q8_planes16+expert_tiles16+exact_dense_i8+shared_gu_pair+coalesced_gdn+gdn_finish_q81+hc_fused_q81+prequantized_routing'
     if native_mode!='fp32':summary['selected_target']=summary['selected_target'].replace('strata_bitplane_fp32','strata_bitplane_q81')+'+'+native_mode
     if model.tensorcore_qsa:summary['selected_target']+='+strata_tf32_qsa'
     rendered,ids=encode_chat(tokenizer,prompt)

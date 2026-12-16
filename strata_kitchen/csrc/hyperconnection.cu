@@ -6,6 +6,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <torch/library.h>
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <cmath>
 
 namespace {
@@ -26,7 +27,23 @@ __device__ float sumwarp(float x) {
     for(int d=16;d;d>>=1)x+=__shfl_down_sync(0xffffffff,x,d);
     return x;
 }
-__global__ void norm_kernel(const float* x,const float* w,float* y,float eps) {
+// Same Q8_1 encoding as packed_gemv.cu:q81_store. Warp lanes always
+// cover one complete 32-element block, including the final HC row.
+__device__ __forceinline__ void hc_q81_store(float v,uint8_t* dst,int lane){
+    bool finite=__all_sync(0xffffffff,isfinite(v));
+    float a=fabsf(v),s=v;
+    for(int o=16;o;o>>=1){a=fmaxf(a,__shfl_xor_sync(0xffffffff,a,o));s+=__shfl_xor_sync(0xffffffff,s,o);}
+    float d=fminf(__fdiv_rn(a,127.f),65504.f);
+    float z=finite&&d>0?roundf(__fdiv_rn(v,d)):0.f;
+    dst[4+lane]=uint8_t(int(fmaxf(-127.f,fminf(127.f,z))));
+    if(lane==0){
+        float scale=finite?d:__int_as_float(0x7fc00000);
+        float sum=finite?fmaxf(-65504.f,fminf(65504.f,s)):__int_as_float(0x7fc00000);
+        *reinterpret_cast<__half2*>(dst)=__floats2half2_rn(scale,sum);
+    }
+}
+template<bool QUANT=false>
+__global__ void norm_kernel(const float* x,const float* w,float* y,float eps,uint8_t* q=nullptr) {
     int row=blockIdx.x, lane=threadIdx.x, base=row*H;
     float total=0.f;
     for(int j=lane;j<H;j+=blockDim.x){float a=x[base+j];total+=a*a;}
@@ -36,16 +53,22 @@ __global__ void norm_kernel(const float* x,const float* w,float* y,float eps) {
     __syncthreads();
     if(lane==0){float v=0.f;for(int i=0;i<8;++i)v+=sums[i];scale=rsqrtf(v/H+eps);}
     __syncthreads();
-    for(int j=lane;j<H;j+=blockDim.x)y[base+j]=(x[base+j]*scale)*w[(row%C)*H+j];
+    for(int j=lane;j<H;j+=blockDim.x){
+        float v=(x[base+j]*scale)*w[(row%C)*H+j];
+        y[base+j]=v;
+        if constexpr(QUANT)hc_q81_store(v,q+int64_t((base+j)/32)*36,j&31);
+    }
 }
-__global__ void mix_kernel(const float* norm,const float* gate,float* out,int n) {
+template<bool QUANT=false>
+__global__ void mix_kernel(const float* norm,const float* gate,float* out,int n,uint8_t* q=nullptr) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=n*H)return;
     int base=(i/H)*C*H+i%H;
     float s=0.f;
     #pragma unroll
     for(int c=0;c<C;++c)s+=norm[base+c*H]*sigmoid(gate[base+c*H]);
-    out[i]=s*.25f;
+    float v=s*.25f;out[i]=v;
+    if constexpr(QUANT)hc_q81_store(v,q+int64_t(i/32)*36,i&31);
 }
 __global__ void combine_kernel(const float* h,const float* y,const float* inj,float* out,int n,int stride) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -63,7 +86,7 @@ void hc_norm_cuda(const at::Tensor& x,const at::Tensor& w,at::Tensor out,double 
     disjoint(out,x);disjoint(out,w);
     c10::cuda::CUDAGuard guard(dev);
     auto stream=c10::cuda::getCurrentCUDAStream(x.get_device());
-    norm_kernel<<<x.size(0)*C,256,0,stream.stream()>>>(x.data_ptr<float>(),w.data_ptr<float>(),out.data_ptr<float>(),float(eps));
+    norm_kernel<false><<<x.size(0)*C,256,0,stream.stream()>>>(x.data_ptr<float>(),w.data_ptr<float>(),out.data_ptr<float>(),float(eps));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 void hc_mix_cuda(const at::Tensor& x,const at::Tensor& gate,at::Tensor out) {
@@ -71,7 +94,27 @@ void hc_mix_cuda(const at::Tensor& x,const at::Tensor& gate,at::Tensor out) {
     TORCH_CHECK(gate.sizes()==x.sizes()&&out.dim()==2&&out.size(0)==x.size(0)&&out.size(1)==H,"Invalid HC mix geometry");
     disjoint(out,x);disjoint(out,gate);
     c10::cuda::CUDAGuard guard(dev);auto stream=c10::cuda::getCurrentCUDAStream(x.get_device());
-    mix_kernel<<<(out.numel()+255)/256,256,0,stream.stream()>>>(x.data_ptr<float>(),gate.data_ptr<float>(),out.data_ptr<float>(),int(x.size(0)));
+    mix_kernel<false><<<(out.numel()+255)/256,256,0,stream.stream()>>>(x.data_ptr<float>(),gate.data_ptr<float>(),out.data_ptr<float>(),int(x.size(0)));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+void qcheck(const at::Tensor& q,const at::Tensor& out,int64_t cols){
+    TORCH_CHECK(q.is_cuda()&&q.device()==out.device()&&q.scalar_type()==at::kByte&&q.is_contiguous()&&!q.requires_grad()&&q.dim()==2&&q.size(0)==out.size(0)&&q.size(1)==cols/32*36&&reinterpret_cast<uintptr_t>(q.data_ptr())%4==0,"Invalid HC Q81 buffer");
+    disjoint(q,out);
+}
+void hc_norm_quant_cuda(const at::Tensor& x,const at::Tensor& w,at::Tensor out,at::Tensor q,double eps){
+    auto dev=x.device();check(x,dev);check(w,dev);check(out,dev);geom(x);
+    TORCH_CHECK(w.dim()==2&&w.size(0)==C&&w.size(1)==H&&out.sizes()==x.sizes()&&eps>0&&std::isfinite(eps),"Invalid HC norm geometry");
+    qcheck(q,out,C*H);disjoint(out,x);disjoint(out,w);disjoint(q,x);disjoint(q,w);
+    c10::cuda::CUDAGuard guard(dev);auto st=c10::cuda::getCurrentCUDAStream(x.get_device());
+    norm_kernel<true><<<x.size(0)*C,256,0,st.stream()>>>(x.data_ptr<float>(),w.data_ptr<float>(),out.data_ptr<float>(),float(eps),q.data_ptr<uint8_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+void hc_mix_quant_cuda(const at::Tensor& x,const at::Tensor& gate,at::Tensor out,at::Tensor q){
+    auto dev=x.device();check(x,dev);check(gate,dev);check(out,dev);geom(x);
+    TORCH_CHECK(gate.sizes()==x.sizes()&&out.dim()==2&&out.size(0)==x.size(0)&&out.size(1)==H,"Invalid HC mix geometry");
+    qcheck(q,out,H);disjoint(out,x);disjoint(out,gate);disjoint(q,x);disjoint(q,gate);
+    c10::cuda::CUDAGuard guard(dev);auto st=c10::cuda::getCurrentCUDAStream(x.get_device());
+    mix_kernel<true><<<out.numel()/256,256,0,st.stream()>>>(x.data_ptr<float>(),gate.data_ptr<float>(),out.data_ptr<float>(),int(x.size(0)),q.data_ptr<uint8_t>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 void hc_combine_cuda(const at::Tensor& h,const at::Tensor& y,const at::Tensor& inj,at::Tensor out) {
@@ -91,11 +134,15 @@ void hc_combine_cuda(const at::Tensor& h,const at::Tensor& y,const at::Tensor& i
 }
 TORCH_LIBRARY_FRAGMENT(strata_kitchen,m) {
     m.def("hc_norm_out(Tensor x, Tensor w, Tensor(a!) out, float eps) -> ()");
+    m.def("hc_norm_quant_out(Tensor x, Tensor w, Tensor(a!) out, Tensor(b!) q, float eps) -> ()");
+    m.def("hc_mix_quant_out(Tensor x, Tensor gate, Tensor(a!) out, Tensor(b!) q) -> ()");
     m.def("hc_mix_out(Tensor x, Tensor gate, Tensor(a!) out) -> ()");
     m.def("hc_combine_out(Tensor h, Tensor y, Tensor inj, Tensor(a!) out) -> ()");
 }
 TORCH_LIBRARY_IMPL(strata_kitchen,CUDA,m) {
     m.impl("hc_norm_out",&hc_norm_cuda);
+    m.impl("hc_norm_quant_out",&hc_norm_quant_cuda);
+    m.impl("hc_mix_quant_out",&hc_mix_quant_cuda);
     m.impl("hc_mix_out",&hc_mix_cuda);
     m.impl("hc_combine_out",&hc_combine_cuda);
 }

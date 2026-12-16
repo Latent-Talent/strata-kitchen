@@ -26,8 +26,10 @@ class HeadScreen:
         if (view.mode!="fp32" and not quantized) or n>16:
             y=view.linear("output.weight",x);v,i=y.max(-1)
             return torch.where(torch.isfinite(v),i,-1)
-        q=torch.empty(n,self.cols//32*36,device=dev,dtype=torch.uint8)
-        q81_out(x,q)
+        if quantized:q=view.activation_codes(x,x)
+        else:
+            q=torch.empty(n,self.cols//32*36,device=dev,dtype=torch.uint8)
+            q81_out(x,q)
         if quantized:
             # The screen and refinement consume identical Q81 codes.
             # q81_store emits a NaN scale for a nonfinite input and the

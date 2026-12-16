@@ -50,3 +50,17 @@ native tiled approach, not a port of its SM120 quantization.
 Potential tradeoff: the changed stride may hurt single-row DP4A
 locality. Strict token and reload qualification retained; exact
 operator tests compare old and new layouts. GPU unverified.
+
+## Fused HC activation handoff
+e9eb3fa2 qualified all six cases with 17,565,745,152 expert bytes
+repacked. Short graph greedy/MTP 73.10/75.06 t/s; long graph
+greedy/MTP 93.48/115.89 t/s; long MTP prefill 786.91 t/s.
+Verification remains the primary bottleneck. This candidate fuses
+the established HC normalization and mixing arithmetic with the
+Q8_1 warp quantizer. The resulting FP32 tensor and code image are
+handed directly to the next projection, routed expert and vocabulary
+screen, removing redundant quantization launches. No change to
+weight storage, cache precision or speculative depth. The optional
+prequantized expert ABI is used only for a matching in-lease tensor
+identity. Existing paths default to quantizing internally. Exact
+FP32/Q81 operator regression tests added; hardware unverified.

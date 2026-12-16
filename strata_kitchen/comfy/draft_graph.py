@@ -99,6 +99,7 @@ class DraftGraph(TargetGraphs):
         x,inj=m.mix(v,h,"hc_ffn")
         h=m.combine(h,m.ffn(v,x),inj)
         x,_=m.mix(v,h[-1:],"nextn.hc_head",output=True)
+        if v._q81_source is x:head._q81_source=x;head._q81_codes=v._q81_codes
         if self.screen is not None:buf["first"].copy_(self.screen.select(head,x)[0])
         else:
             logits=head.linear("output.weight",x)
@@ -184,6 +185,7 @@ class DraftGraph(TargetGraphs):
             x,inj=m.mix(v,h,"hc_ffn")
             h=m.combine(h,m.ffn(v,x),inj)
             x,_=m.mix(v,h,"nextn.hc_head",output=True)
+            if v._q81_source is x:head._q81_source=x;head._q81_codes=v._q81_codes
             if self.screen is not None:idx=self.screen.select(head,x)
             else:
                 logits=head.linear("output.weight",x)
