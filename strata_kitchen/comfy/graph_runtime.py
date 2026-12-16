@@ -15,7 +15,7 @@ from .qsa import sparse_attention
 log=logging.getLogger(__name__)
 
 class TargetGraphs:
-    def __init__(self,model,state,width):
+    def __init__(self,model,state,width,dense_cap=0,screen=None):
         self.m=model;self.state=state;self.width=width
         self.stack=ExitStack();self.raw=[];self.graph=None
         self.closed=False;self.runs=0;self.captures=0
@@ -23,6 +23,8 @@ class TargetGraphs:
         self.stream=torch.cuda.Stream(device=self.dev)
         self.caller=torch.cuda.current_stream(self.dev)
         self.origin=0
+        self.dense_cap=dense_cap
+        self.screen=screen
         self.prev=None
         self.views=[]
         self.graph_state=None
@@ -79,6 +81,12 @@ class TargetGraphs:
         self.views=[SlabView(slab,raw,m.mode,m.dense_tile,m.runtime_optimized,None)
                     for slab,raw in zip(list(m.blocks[:-1])+[m.head],self.raw)]
         self.output=None
+        if self.dense_cap:
+            for pool in gs.kv_pools.values():
+                pool.k[pool.length:self.dense_cap].zero_();pool.v[pool.length:self.dense_cap].zero_()
+        if self.screen is None and getattr(m,'bitplane_head',False):
+            from .vhead import HeadScreen
+            self.screen=HeadScreen(self.views[-1])
 
     def _attention(self,v,x,gs,i,positions,rope):
         m=self.m;t=self.width
@@ -106,6 +114,17 @@ class TargetGraphs:
         norm=text_rope(rms(mean,v.plain("indexer.k_norm.weight"),m.eps)[:,None,:],gi*4+self.origin,m.nrot,m.rope_base,m.rope_factor)[:,0,:]
         # Duplicate terminal indices carry identical values.
         pooled.index_copy_(0,gi,norm)
+        if self.dense_cap:
+            # A fixed causal bucket preserves dense SDPA below the QSA
+            # threshold; positions and mask values change on device.
+            import torch.nn.functional as F
+            cap=self.dense_cap
+            keys=torch.arange(cap,device=x.device)
+            mask=keys[None,:]<=slots[:,None]
+            y=F.scaled_dot_product_attention(q.to(pool.k.dtype).transpose(0,1)[None],
+                pool.k[:cap].transpose(0,1)[None],pool.v[:cap].transpose(0,1)[None],
+                attn_mask=mask,dropout_p=0.0,scale=m.attn_scale or dim**-0.5,enable_gqa=True)[0].transpose(0,1)
+            return v.linear("attn_output.weight",(y.float()*gate.sigmoid()).flatten(1))
         qi=v.linear("indexer.q_proj.weight",x).reshape(t,-1,raw.shape[-1])
         qi=text_rope(rms(qi,v.plain("indexer.q_norm.weight"),m.eps),positions,m.nrot,m.rope_base,m.rope_factor,rope)
         width=m.qsa_budget+3
@@ -138,9 +157,11 @@ class TargetGraphs:
             h=m.combine(h,m.ffn(v,x),inj)
         v=self.views[-1];v._q81_source=v._q81_codes=None;v.native_bf16=m.strata_router
         x,_=m.mix(v,h,"output_hc",output=True)
-        logits=v.linear("output.weight",x)
-        values,indices=logits.max(-1)
-        indices=torch.where(torch.isfinite(values),indices,-1)
+        if self.screen is not None:indices=self.screen.select(v,x)
+        else:
+            logits=v.linear("output.weight",x)
+            values,indices=logits.max(-1)
+            indices=torch.where(torch.isfinite(values),indices,-1)
         self.keep.copy_((indices[:-1]==self.expected).long().cumprod(0).sum()+1)
         for i,(k,val,gate,beta) in gs.trace["gdn_replay"].items():
             torch.ops.strata_kitchen.gdn_commit_dev(gs.delta[i],k,val,gate,beta,self.keep)
@@ -211,7 +232,7 @@ class TargetGraphs:
             # unpinning native model storage. No graph survives a request.
             if self.graph is not None:self.graph.reset()
             self.graph=None;self.output=None;self.views.clear()
-            self.graph_state=None;self.raw.clear()
+            self.graph_state=None;self.raw.clear();self.screen=None
             self.stack.close()
             self.caller.synchronize()
 

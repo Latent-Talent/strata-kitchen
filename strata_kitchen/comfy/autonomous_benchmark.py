@@ -34,7 +34,7 @@ class QualificationFailure(Exception):pass
 def configure(model,name):
     model.mode,model.gdn_mode,model.attention_mode=POLICIES[name]
     model.dense_tile=1;model.fused_gdn=False;model.runtime_optimized=False;model.fused_hc=False;model.reuse_workspace=False;model.fast_routing=False
-    model.strata_router=False;model.tensorcore_q8=False;model.replay_gdn=False;model.native_verify_moe=False;model.target_graphs=False;model.draft_graphs=False
+    model.strata_router=False;model.tensorcore_q8=False;model.replay_gdn=False;model.native_verify_moe=False;model.target_graphs=False;model.draft_graphs=False;model.bitplane_head=False
 
 def sync(model):
     if model.compute_device.type=="cuda":torch.cuda.synchronize(model.compute_device)
@@ -155,6 +155,7 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
     graph_runs=0;graph_captures=0
     draft_graph=None;draft_graph_runs=0;draft_graph_captures=0
     draft_refresh_runs=0;draft_refresh_captures=0
+    dense_cap=min(model.qsa_budget,((len(ids)+max_new+8+127)//128)*128) if len(ids)+max_new+8<=model.qsa_budget else 0
     if first in stops:stop=first
     elif max_new==1:generated.append(first)
     else:
@@ -181,8 +182,8 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
                 requested=adaptive_depth(result["rounds"]) if depth=="adaptive" else adaptive_cost_depth(result["rounds"]) if depth=="cost" else depth
                 n=min(requested,max_new-len(generated),model.max_context-target.position-1)
                 graph_draft=(getattr(model,"draft_graphs",False) and depth==4 and n==4
-                    and draft_mode in (None,target_mode) and draft.position>=model.qsa_budget+5
-                    and draft.position+len(dt)+4<=model.max_context and model.n in draft.kv_pools
+                    and draft_mode in (None,target_mode) and (dense_cap or draft.position>=model.qsa_budget+5)
+                    and draft.position+len(dt)+4<=min(model.max_context,dense_cap or model.max_context) and model.n in draft.kv_pools
                     and not draft.kv_pools[model.n].shared and not draft.kv_pools[model.n].borrowed_tail)
                 if draft_graph is not None and not graph_draft:
                     draft_graph_runs+=draft_graph.runs;draft_graph_captures+=draft_graph.captures
@@ -191,7 +192,7 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
                 if graph_draft:
                     if draft_graph is None:
                         from .draft_graph import DraftGraph
-                        draft_graph=DraftGraph(model,draft)
+                        draft_graph=DraftGraph(model,draft,dense_cap=dense_cap,screen=graph.screen if graph is not None else None)
                         draft_graph.__enter__()
                     proposals=draft_graph.refresh_and_chain(dt,dh)
                     # Speculative steps beyond the first EOS are discarded,
@@ -213,15 +214,15 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
                 after_draft=perf_counter()
                 window=[token]+proposals
                 use_graph=(getattr(model,"target_graphs",False) and commit=="prefix" and depth==4
-                           and len(window)==5 and target.position>=model.qsa_budget+4
-                           and target.position+8<=model.max_context)
+                           and len(window)==5 and (dense_cap or target.position>=model.qsa_budget+4)
+                           and target.position+8<=min(model.max_context,dense_cap or model.max_context))
                 if graph is not None and not use_graph:
                     graph_runs+=graph.runs;graph_captures+=graph.captures
                     graph.close();graph=None
                 if use_graph:
                     if graph is None:
                         from .graph_runtime import TargetGraphs
-                        graph=TargetGraphs(model,target,5)
+                        graph=TargetGraphs(model,target,5,dense_cap=dense_cap,screen=draft_graph.screen if draft_graph is not None else None)
                         graph.__enter__()
                     argmax,graph_keep,vh=graph.run(window)
                     saved=vy=None

@@ -12,8 +12,8 @@ from .graph_runtime import TargetGraphs
 from .qwen4_model import SlabView,RequestState,rms,rope_factors
 
 class DraftGraph(TargetGraphs):
-    def __init__(self,model,state):
-        super().__init__(model,state,1)
+    def __init__(self,model,state,dense_cap=0,screen=None):
+        super().__init__(model,state,1,dense_cap=dense_cap,screen=screen)
         self.origin=1
         self.refreshes=0
         self.table=None
@@ -66,6 +66,11 @@ class DraftGraph(TargetGraphs):
         self.initialized=True
         self.views=[SlabView(slab,raw,m.mode,m.dense_tile,True)
                     for slab,raw in zip((m.blocks[-1],m.head),self.raw)]
+        if self.dense_cap:
+            pool.k[pool.length:self.dense_cap].zero_();pool.v[pool.length:self.dense_cap].zero_()
+        if self.screen is None and getattr(m,'bitplane_head',False):
+            from .vhead import HeadScreen
+            self.screen=HeadScreen(self.views[-1])
 
     def _refresh_body(self,buf,n):
         m=self.m;v,head=self.views;gs=self.graph_state
@@ -92,16 +97,18 @@ class DraftGraph(TargetGraphs):
         x,inj=m.mix(v,h,"hc_ffn")
         h=m.combine(h,m.ffn(v,x),inj)
         x,_=m.mix(v,h[-1:],"nextn.hc_head",output=True)
-        logits=head.linear("output.weight",x)
-        value,idx=logits[-1].max(-1)
-        buf["first"].copy_(torch.where(torch.isfinite(value),idx,-1))
+        if self.screen is not None:buf["first"].copy_(self.screen.select(head,x)[0])
+        else:
+            logits=head.linear("output.weight",x)
+            value,idx=logits[-1].max(-1)
+            buf["first"].copy_(torch.where(torch.isfinite(value),idx,-1))
         buf["last"].copy_(h[-1:])
         v._q81_source=v._q81_codes=None
         head._q81_source=head._q81_codes=None
 
     def refresh_and_chain(self,tokens,hidden):
         m=self.m;st=self.state;n=len(tokens);i=m.n
-        if not 1<=n<=5 or st.position<m.qsa_budget+5 or st.position+n+4>m.max_context:
+        if not 1<=n<=5 or (not self.dense_cap and st.position<m.qsa_budget+5) or st.position+n+4>min(m.max_context,self.dense_cap or m.max_context):
             raise RuntimeError("Invalid captured draft refresh")
         self.stream.wait_stream(self.caller)
         with torch.cuda.stream(self.stream):
@@ -175,9 +182,12 @@ class DraftGraph(TargetGraphs):
             x,inj=m.mix(v,h,"hc_ffn")
             h=m.combine(h,m.ffn(v,x),inj)
             x,_=m.mix(v,h,"nextn.hc_head",output=True)
-            logits=head.linear("output.weight",x)
-            values,idx=logits.max(-1)
-            self.token.copy_(torch.where(torch.isfinite(values)&(self.token>=0),idx,-1))
+            if self.screen is not None:idx=self.screen.select(head,x)
+            else:
+                logits=head.linear("output.weight",x)
+                values,idx=logits.max(-1)
+                idx=torch.where(torch.isfinite(values),idx,-1)
+            self.token.copy_(torch.where(self.token>=0,idx,-1))
             self.proposals[j:j+1].copy_(self.token)
             self.hidden.copy_(h)
             self.pos.add_(1)
