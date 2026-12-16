@@ -17,6 +17,7 @@ from ..checkpoint_rows import PhysicalRows,decode_rows,ROW_BYTES
 from ..ple import PLEHash
 from ..dense32 import dense_out
 from ..q8_layout import pack_q8_planes
+from ..expert_layout import pack_expert_tiles
 from ..routed import grouped_out,workspace
 from ..q81 import q81_out,q81_workspace,q81_moe_out
 from ..gdn import gdn_step_out
@@ -104,11 +105,12 @@ def entries_for(ckpt,index):
 
 class LayerSlab(torch.nn.Module):
     """One native cast per connected block, no nested casts or retained pointers."""
-    def __init__(self,ckpt,index,layout,backing):
+    def __init__(self,ckpt,index,layout,backing,tile_experts=False):
         super().__init__()
         import comfy.ops as ops
         self.index=index
         self.entries,self.spec,self.expert_offset,size=layout
+        self.tiled_experts=bool(tile_experts and self.spec is not None and self.spec.gate_up_format in ('IQ4_XS','Q4_0') and self.spec.down_format in ('IQ4_XS','Q4_0'))
         raw=torch.zeros(1,size,dtype=torch.uint8)
         dest=raw.numpy().reshape(-1)
         for e in self.entries.values():
@@ -123,8 +125,12 @@ class LayerSlab(torch.nn.Module):
                                       (u,spec.intermediate,spec.gu.row_bytes,spec.up_offset,spec.down_offset),
                                       (d,spec.hidden,spec.down.row_bytes,spec.down_offset,spec.stride)):
                 src=raw_rows(tensor,spec.experts*rows,rb).reshape(spec.experts,-1)
-                np.copyto(bank[:,lo:hi],src)
-                if not np.array_equal(bank[:,lo:hi],src):raise RuntimeError("Expert packing mismatch")
+                if self.tiled_experts:
+                    cols=spec.hidden if lo<spec.down_offset else spec.intermediate
+                    pack_expert_tiles(src,bank[:,lo:hi],spec.experts,rows,cols,rb//(cols//256))
+                else:
+                    np.copyto(bank[:,lo:hi],src)
+                    if not np.array_equal(bank[:,lo:hi],src):raise RuntimeError("Expert packing mismatch")
         self.bank=ops.manual_cast.Linear(size,1,bias=False,device="cpu",dtype=torch.uint8)
         mapped=backing.map(raw)
         self.bank.weight=torch.nn.Parameter(mapped,requires_grad=False)
@@ -232,7 +238,7 @@ class SlabView:
             buffers=self.scratch.workspace(key,allocate)
         if self.mode=="fp32":
             plan,mid,parts,out=buffers
-            grouped_out(raw,spec,a,ids,scores,plan,mid,parts,out,tile=1 if t==1 else 4)
+            grouped_out(raw,spec,a,ids,scores,plan,mid,parts,out,tile=1 if t==1 else 4,tiled=self.slab.tiled_experts)
         else:
             plan,mid,parts,out,xq,hq=buffers
             sub={"group32":0,"fused8":8,"fused16":16}.get(self.mode,(8 if spec.gate_up_format=="Q4_0" else 16) if t==1 else 0)
@@ -242,7 +248,7 @@ class SlabView:
                 # measured multirow path regressed; retain qualified
                 # unfused MMA for batched verification/prefill.
                 sub=(256 if t<4 else 128) if self.mode=='strata_i8' else 64
-            q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq,group32=True,fused_subwarp=sub)
+            q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq,group32=True,fused_subwarp=sub,tiled=self.slab.tiled_experts)
             # The shared expert immediately consumes the same input.
             # Reuse codes written by the routed kernel instead of
             # launching a second activation quantizer. This view's
@@ -273,7 +279,7 @@ class RequestState:
         return self.scratch[key]
 
 class Qwen4TextModel(torch.nn.Module):
-    def __init__(self,ckpt,device,check,host_available,mode="fp32",scratch_dir=None,on_assembly=None):
+    def __init__(self,ckpt,device,check,host_available,mode="fp32",scratch_dir=None,on_assembly=None,tile_experts=False):
         super().__init__()
         self.device=torch.device("cpu")
         self.compute_device=device
@@ -351,7 +357,7 @@ class Qwen4TextModel(torch.nn.Module):
         self.blocks=torch.nn.ModuleList()
         for i,layout in enumerate(layouts):
             check()
-            self.blocks.append(LayerSlab(ckpt,i,layout,backing))
+            self.blocks.append(LayerSlab(ckpt,i,layout,backing,tile_experts=tile_experts))
             avail=host_available()
             log.warning("Strata staged file-backed block %s/%s; host available %.2f GiB",i+1,len(layouts),(avail or 0)/GIB)
             if on_assembly:on_assembly(i,backing.bytes,avail)

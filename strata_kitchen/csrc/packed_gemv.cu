@@ -215,10 +215,16 @@ __global__ void build_groups(const int64_t* ids,int32_t* plan,int e,int n,uint8_
     }
 }
 
+// Tile rows adjacent at a common K256 block, preserving GGUF superblocks.
+template<int B> __device__ __forceinline__ const uint8_t* expert_block(
+    const uint8_t* matrix,int64_t row,int64_t b,int64_t nb,bool tiled){
+    int64_t ix=tiled?((row/16*nb+b)*16+row%16):row*nb+b;
+    return matrix+ix*B;
+}
 template<int F,int B,int TILE,bool GU>
 __global__ void grouped_projection(const uint8_t* raw,const float* x,const int32_t* plan,
                                     float* dst,int e,int k,int64_t h,int64_t f,
-                                    int64_t stride,int64_t down_off) {
+                                    int64_t stride,int64_t down_off,bool tiled) {
     const int group_id=blockIdx.y;
     if(group_id>=plan[0]) return;  // block uniform
     __shared__ uint32_t shared_grid[512];
@@ -239,8 +245,8 @@ __global__ void grouped_projection(const uint8_t* raw,const float* x,const int32
     const int32_t* entries=starts+e+1;
     const uint8_t* blob=raw+int64_t(groups[group_id])*stride;
     const int64_t rb=cols/256*B;
-    const uint8_t* wr=blob+(GU?0:down_off)+row*rb;
-    const uint8_t* ur=GU?blob+(f+row)*rb:nullptr;
+    const uint8_t* wr=blob+(GU?0:down_off);
+    const uint8_t* ur=GU?blob+f*rb:nullptr;
     for(int first=starts[group_id];first<starts[group_id+1];first+=TILE) {
         const int n=min(TILE,starts[group_id+1]-first);
         int ent[TILE]={};
@@ -254,9 +260,9 @@ __global__ void grouped_projection(const uint8_t* raw,const float* x,const int32
         for(int64_t b=0;b<cols/256;++b) {
             #pragma unroll
             for(int g=0;g<8;++g) {
-                const float w=weight_at<F>(wr+b*B,g,lane,shared_grid,shared_lut);
+                const float w=weight_at<F>(expert_block<B>(wr,row,b,cols/256,tiled),g,lane,shared_grid,shared_lut);
                 float up=0;
-                if constexpr(GU) up=weight_at<F>(ur+b*B,g,lane,shared_grid,shared_lut);
+                if constexpr(GU) up=weight_at<F>(expert_block<B>(ur,row,b,cols/256,tiled),g,lane,shared_grid,shared_lut);
                 const int64_t i=b*256+g*32+lane;
                 #pragma unroll
                 for(int j=0;j<TILE;++j) if(j<n) {
@@ -299,7 +305,7 @@ __global__ void grouped_reduce(const float* parts,const float* scores,const int6
 
 void packed_grouped_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at::Tensor& ids,
                         const at::Tensor& scores,at::Tensor plan,at::Tensor mid,at::Tensor parts,at::Tensor out,
-                        int64_t gu_fmt,int64_t down_fmt,int64_t tile) {
+                        int64_t gu_fmt,int64_t down_fmt,int64_t tile,bool tiled) {
     const auto dev=raw.device();
     check(raw,dev,at::kByte);check(x,dev,at::kFloat);check(ids,dev,at::kLong);
     check(scores,dev,at::kFloat);check(plan,dev,at::kInt);check(mid,dev,at::kFloat);
@@ -330,8 +336,8 @@ void packed_grouped_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const
     const dim3 ggrid(static_cast<unsigned>((f+3)/4),cap),dgrid(static_cast<unsigned>((h+3)/4),cap);
     build_groups<<<1,256,0,stream>>>(ids.data_ptr<int64_t>(),plan.data_ptr<int32_t>(),int(e),int(t*k),nullptr,0);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    #define GU(F,B,TILE) grouped_projection<F,B,TILE,true><<<ggrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off)
-    #define DOWN(F,B,TILE) grouped_projection<F,B,TILE,false><<<dgrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),mid.data_ptr<float>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off)
+    #define GU(F,B,TILE) grouped_projection<F,B,TILE,true><<<ggrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),x.data_ptr<float>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off,tiled)
+    #define DOWN(F,B,TILE) grouped_projection<F,B,TILE,false><<<dgrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),mid.data_ptr<float>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off,tiled)
     #define RUN(TILE) if(gu_fmt==0) {GU(0,144,TILE);} else if(gu_fmt==1) {GU(1,136,TILE);} else if(gu_fmt==2) {GU(2,110,TILE);} else {GU(3,144,TILE);} \
         C10_CUDA_KERNEL_LAUNCH_CHECK(); \
         if(down_fmt==0) {DOWN(0,144,TILE);} else if(down_fmt==1) {DOWN(1,136,TILE);} else if(down_fmt==2) {DOWN(2,110,TILE);} else {DOWN(3,144,TILE);}
@@ -551,7 +557,7 @@ __device__ __forceinline__ void full_group_dot(const uint8_t* wr,const uint8_t* 
 
 template<int F,int B,int TILE,bool GU,bool GROUP32,bool STRATA_IQ4=false,bool SMALL_ONLY=false>
 __global__ void grouped_q81(const uint8_t* raw,const uint8_t* x,const int32_t* plan,
-                             float* dst,int e,int k,int64_t h,int64_t f,int64_t stride,int64_t down_off) {
+                             float* dst,int e,int k,int64_t h,int64_t f,int64_t stride,int64_t down_off,bool tiled=false) {
     const int group_id=blockIdx.y;
     if(group_id>=plan[0])return;
     __shared__ uint32_t grid[512];
@@ -568,8 +574,8 @@ __global__ void grouped_q81(const uint8_t* raw,const uint8_t* x,const int32_t* p
     const int32_t* entries=starts+e+1;
     if constexpr(SMALL_ONLY) if(starts[group_id+1]-starts[group_id]>=4)return;
     const uint8_t* blob=raw+int64_t(groups[group_id])*stride;
-    const uint8_t* wr=blob+(GU?0:down_off)+row*rb;
-    const uint8_t* ur=GU?blob+(f+row)*rb:nullptr;
+    const uint8_t* wr=blob+(GU?0:down_off);
+    const uint8_t* ur=GU?blob+f*rb:nullptr;
     for(int first=starts[group_id];first<starts[group_id+1];first+=TILE) {
         const int n=min(TILE,starts[group_id+1]-first);
         int ent[TILE]={};
@@ -582,15 +588,15 @@ __global__ void grouped_q81(const uint8_t* raw,const uint8_t* x,const int32_t* p
         if constexpr(GROUP32) {
             const int g=lane&7;
             for(int64_t b=lane>>3;b<cols/256;b+=4) {
-                full_group_dot<F,TILE,GU,STRATA_IQ4>(wr+b*B,GU?ur+b*B:nullptr,g,a,n,b,grid,s,u);
+                full_group_dot<F,TILE,GU,STRATA_IQ4>(expert_block<B>(wr,row,b,cols/256,tiled),GU?expert_block<B>(ur,row,b,cols/256,tiled):nullptr,g,a,n,b,grid,s,u);
             }
         } else {
             for(int64_t b=0;b<cols/256;++b) {
                 #pragma unroll
                 for(int g0=0;g0<8;g0+=4) {
                     int g=g0+(lane>>3);
-                    Dot4 w=dot4<F>(wr+b*B,g,j4,grid,lut),up{};
-                    if constexpr(GU)up=dot4<F>(ur+b*B,g,j4,grid,lut);
+                    Dot4 w=dot4<F>(expert_block<B>(wr,row,b,cols/256,tiled),g,j4,grid,lut),up{};
+                    if constexpr(GU)up=dot4<F>(expert_block<B>(ur,row,b,cols/256,tiled),g,j4,grid,lut);
                     #pragma unroll
                     for(int t=0;t<TILE;++t)if(t<n) {
                         const uint8_t* ax=a[t]+(b*8+g)*36;
@@ -635,7 +641,7 @@ template<int F> __device__ __forceinline__ float native_group_scaled(const uint8
 }
 template<int F,int B,bool GU,bool FUSE_Q=false>
 __global__ void grouped_i8_mma(const uint8_t* raw,const uint8_t* x,const int32_t* plan,float* dst,
-    int e,int k,int64_t h,int64_t f,int64_t stride,int64_t down_off,uint8_t* hq=nullptr){
+    int e,int k,int64_t h,int64_t f,int64_t stride,int64_t down_off,uint8_t* hq=nullptr,bool tiled=false){
     const int group=blockIdx.y;
     if(group>=plan[0])return;
     const int32_t* groups=plan+1;const int32_t* starts=groups+e;const int32_t* entries=starts+e+1;
@@ -649,8 +655,8 @@ __global__ void grouped_i8_mma(const uint8_t* raw,const uint8_t* x,const int32_t
     const int64_t row0=int64_t(blockIdx.x)*64+warp*16+g,row1=row0+8;
     if(row0>=nr)return; // supported expert dimensions divisible by 256
     const uint8_t* blob=raw+int64_t(groups[group])*stride+(GU?0:down_off);
-    const uint8_t* wr0=blob+row0*rb;const uint8_t* wr1=blob+row1*rb;
-    const uint8_t* ur0=GU?wr0+f*rb:nullptr;const uint8_t* ur1=GU?wr1+f*rb:nullptr;
+    const uint8_t* wr0=blob;const uint8_t* wr1=blob;
+    const uint8_t* ur0=GU?blob+f*rb:nullptr;const uint8_t* ur1=ur0;
     for(int first=starts[group];first<starts[group+1];first+=8){
         const int n=min(8,starts[group+1]-first);
         const int ent=g<n?entries[first+g]:0;
@@ -661,8 +667,8 @@ __global__ void grouped_i8_mma(const uint8_t* raw,const uint8_t* x,const int32_t
             float partial[4][4]={},partial_up[4][4]={};
             for(int64_t b=0;b<nc/256;++b){
                 int bb=int(b)&3;
-                const uint8_t* w0=wr0+b*B;const uint8_t* w1=wr1+b*B;
-                const uint8_t* u0=GU?ur0+b*B:nullptr;const uint8_t* u1=GU?ur1+b*B:nullptr;
+                const uint8_t* w0=expert_block<B>(wr0,row0,b,nc/256,tiled);const uint8_t* w1=expert_block<B>(wr1,row1,b,nc/256,tiled);
+                const uint8_t* u0=GU?expert_block<B>(ur0,row0,b,nc/256,tiled):nullptr;const uint8_t* u1=GU?expert_block<B>(ur1,row1,b,nc/256,tiled):nullptr;
                 const uint8_t* a=ax+(b*8+sub)*36;
                 uint32_t bx0=g<n?bytes4(a+4+tig*4):0u;
                 uint32_t bx1=g<n?bytes4(a+4+16+tig*4):0u;
@@ -793,7 +799,7 @@ __global__ void grouped_gu_quant(const uint8_t* raw,const uint8_t* x,const int32
 // the quantized dot or warp reduction order. Inspired by Strata native GU.
 template<int F,int B,int TILE,bool STRATA_IQ4=false,bool SMALL_ONLY=false>
 __global__ void grouped_gu_quant_warp(const uint8_t* raw,const uint8_t* x,const int32_t* plan,
-                float* mid,uint8_t* hq,int e,int k,int64_t h,int64_t f,int64_t stride) {
+                float* mid,uint8_t* hq,int e,int k,int64_t h,int64_t f,int64_t stride,bool tiled=false) {
     const int group_id=blockIdx.y;
     if(group_id>=plan[0])return;
     __shared__ uint32_t grid[512];
@@ -819,12 +825,12 @@ __global__ void grouped_gu_quant_warp(const uint8_t* raw,const uint8_t* x,const 
         for(int j=0;j<4;++j){
             const int r=warp+j*8;
             const int64_t row=int64_t(blockIdx.x)*32+r;
-            const uint8_t* wr=blob+row*rb;
-            const uint8_t* ur=blob+(f+row)*rb;
+            const uint8_t* wr=blob;
+            const uint8_t* ur=blob+f*rb;
             float s[TILE]={},u[TILE]={};
             const int g=lane&7;
             for(int64_t b=lane>>3;b<h/256;b+=4)
-                full_group_dot<F,TILE,true,STRATA_IQ4>(wr+b*B,ur+b*B,g,a,n,b,grid,s,u);
+                full_group_dot<F,TILE,true,STRATA_IQ4>(expert_block<B>(wr,row,b,h/256,tiled),expert_block<B>(ur,row,b,h/256,tiled),g,a,n,b,grid,s,u);
             #pragma unroll
             for(int t=0;t<TILE;++t)if(t<n){
                 for(int d=16;d;d>>=1){
@@ -846,7 +852,8 @@ __global__ void grouped_gu_quant_warp(const uint8_t* raw,const uint8_t* x,const 
 
 void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at::Tensor& ids,
                         const at::Tensor& scores,at::Tensor plan,at::Tensor mid,at::Tensor parts,at::Tensor out,at::Tensor xq,at::Tensor hq,
-                        int64_t gu_fmt,int64_t down_fmt,int64_t tile,bool group32,int64_t fused_subwarp) {
+                        int64_t gu_fmt,int64_t down_fmt,int64_t tile,bool group32,int64_t fused_subwarp,bool tiled) {
+    TORCH_CHECK(!tiled||fused_subwarp==64||fused_subwarp==128||fused_subwarp==256,"Tiled experts require native Q81 mode");
     const auto dev=raw.device();
     check(raw,dev,at::kByte);check(x,dev,at::kFloat);check(ids,dev,at::kLong);
     check(scores,dev,at::kFloat);check(plan,dev,at::kInt);check(mid,dev,at::kFloat);
@@ -900,10 +907,10 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
         // exact DP4A warp order; large groups use the qualified MMA order.
         // No global readback/requantization of the intermediate matrix.
         TORCH_CHECK((gu_fmt==1||gu_fmt==3)&&(down_fmt==1||down_fmt==3),"Native Q81 supports IQ4_XS/Q4_0");
-        #define FUSED_NATIVE_GU(F,B,SM) grouped_gu_quant_warp<F,B,4,true,SM><<<dim3(f/32,cap),256,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),hq.data_ptr<uint8_t>(),int(e),int(k),h,f,stride)
-        #define FUSED_NATIVE_DN(F,B,SM) grouped_q81<F,B,4,false,true,true,SM><<<dgrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),hq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off)
-        #define FUSED_MMA_GU(F,B) grouped_i8_mma<F,B,true,true><<<dim3(f/64,cap),128,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off,hq.data_ptr<uint8_t>())
-        #define FUSED_MMA_DN(F,B) grouped_i8_mma<F,B,false><<<dim3(h/64,cap),128,0,stream>>>(raw.data_ptr<uint8_t>(),hq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off)
+        #define FUSED_NATIVE_GU(F,B,SM) grouped_gu_quant_warp<F,B,4,true,SM><<<dim3(f/32,cap),256,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),hq.data_ptr<uint8_t>(),int(e),int(k),h,f,stride,tiled)
+        #define FUSED_NATIVE_DN(F,B,SM) grouped_q81<F,B,4,false,true,true,SM><<<dgrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),hq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off,tiled)
+        #define FUSED_MMA_GU(F,B) grouped_i8_mma<F,B,true,true><<<dim3(f/64,cap),128,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off,hq.data_ptr<uint8_t>(),tiled)
+        #define FUSED_MMA_DN(F,B) grouped_i8_mma<F,B,false><<<dim3(h/64,cap),128,0,stream>>>(raw.data_ptr<uint8_t>(),hq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off,nullptr,tiled)
         if(t<4){
             // Actual router emits distinct IDs per token. This path also
             // handles repeated external IDs through the all-group DP4A loop.
@@ -921,10 +928,10 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
         // 64: native Q81 integer-scale DP4A; 128: same small-group path
         // plus INT8 tensor-core groups. Other formats retain old path.
         TORCH_CHECK((gu_fmt==1||gu_fmt==3)&&(down_fmt==1||down_fmt==3),"Native Q81 supports IQ4_XS/Q4_0");
-        #define NATIVE_GU(F,B,SM) grouped_q81<F,B,4,true,true,true,SM><<<ggrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off)
-        #define NATIVE_DN(F,B,SM) grouped_q81<F,B,4,false,true,true,SM><<<dgrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),hq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off)
-        #define MMA_GU(F,B) grouped_i8_mma<F,B,true><<<dim3(f/64,cap),128,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off)
-        #define MMA_DN(F,B) grouped_i8_mma<F,B,false><<<dim3(h/64,cap),128,0,stream>>>(raw.data_ptr<uint8_t>(),hq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off)
+        #define NATIVE_GU(F,B,SM) grouped_q81<F,B,4,true,true,true,SM><<<ggrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off,tiled)
+        #define NATIVE_DN(F,B,SM) grouped_q81<F,B,4,false,true,true,SM><<<dgrid,128,0,stream>>>(raw.data_ptr<uint8_t>(),hq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off,tiled)
+        #define MMA_GU(F,B) grouped_i8_mma<F,B,true><<<dim3(f/64,cap),128,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),int(e),int(k),h,f,stride,off,nullptr,tiled)
+        #define MMA_DN(F,B) grouped_i8_mma<F,B,false><<<dim3(h/64,cap),128,0,stream>>>(raw.data_ptr<uint8_t>(),hq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),parts.data_ptr<float>(),int(e),int(k),h,f,stride,off,nullptr,tiled)
         if(fused_subwarp==128){
             if(gu_fmt==1){NATIVE_GU(1,136,true);MMA_GU(1,136);}else{NATIVE_GU(3,144,true);MMA_GU(3,144);}
         }else{if(gu_fmt==1){NATIVE_GU(1,136,false);}else{NATIVE_GU(3,144,false);}}
@@ -1334,8 +1341,8 @@ TORCH_LIBRARY_FRAGMENT(strata_kitchen,m) {
     m.def("dense32_out(Tensor raw, Tensor x, Tensor(a!) out, Tensor? q, int fmt, int tile=1) -> ()");
     m.def("packed_gemv_out(Tensor raw, Tensor x, Tensor(a!) out, int format) -> ()");
     m.def("q81_out(Tensor x, Tensor(a!) q) -> ()");
-    m.def("packed_q81_moe_out(Tensor raw, Tensor x, Tensor ids, Tensor scores, Tensor(a!) plan, Tensor(b!) mid, Tensor(c!) parts, Tensor(d!) out, Tensor(e!) xq, Tensor(f!) hq, int gu_fmt, int down_fmt, int tile, bool group32=False, int fused_subwarp=0) -> ()");
-    m.def("packed_grouped_moe_out(Tensor raw, Tensor x, Tensor ids, Tensor scores, Tensor(a!) plan, Tensor(b!) mid, Tensor(c!) parts, Tensor(d!) out, int gu_fmt, int down_fmt, int tile) -> ()");
+    m.def("packed_q81_moe_out(Tensor raw, Tensor x, Tensor ids, Tensor scores, Tensor(a!) plan, Tensor(b!) mid, Tensor(c!) parts, Tensor(d!) out, Tensor(e!) xq, Tensor(f!) hq, int gu_fmt, int down_fmt, int tile, bool group32=False, int fused_subwarp=0, bool tiled=False) -> ()");
+    m.def("packed_grouped_moe_out(Tensor raw, Tensor x, Tensor ids, Tensor scores, Tensor(a!) plan, Tensor(b!) mid, Tensor(c!) parts, Tensor(d!) out, int gu_fmt, int down_fmt, int tile, bool tiled=False) -> ()");
 }
 TORCH_LIBRARY_IMPL(strata_kitchen,CUDA,m) {
     m.impl("packed_gemv_out",&packed_gemv_out_cuda);

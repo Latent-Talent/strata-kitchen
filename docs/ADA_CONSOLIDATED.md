@@ -34,3 +34,19 @@ and eager reference. Original vocabulary and shared GU ABI retained.
 The benchmark reports repacked bytes. Expert banks are unchanged;
 full persistent megakernels and GPU-only scheduling remain outstanding.
 CPU roundtrip and CUDA exact parity tests added; hardware unverified.
+
+## Expert tile layout
+c440b1df passed all six cases. Long K4 MTP 114.57 t/s,
+prefill 691.41 t/s, graph greedy 89.88 t/s. Short MTP
+57.99 t/s. Native Q8 plane packing covered 1,359,216,640 bytes.
+Default native_integration now packs IQ4_XS and Q4_0 expert
+superblocks into 16-row, K256-major tiles, preserving every
+byte. Gate, up and down occupy the same native offsets and
+size as before. INT8 MMA loads nearby output-row blocks;
+native DP4A and FP32 reload access the same tiled bank,
+without copying weights. Other profiles keep original expert
+layout. This is a local coalescing adaptation of the Strata
+native tiled approach, not a port of its SM120 quantization.
+Potential tradeoff: the changed stride may hurt single-row DP4A
+locality. Strict token and reload qualification retained; exact
+operator tests compare old and new layouts. GPU unverified.

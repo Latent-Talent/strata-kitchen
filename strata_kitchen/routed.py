@@ -78,7 +78,7 @@ def workspace(spec,t,k,device):
             torch.empty(t,spec.hidden,device=device,dtype=torch.float32))
 
 
-def grouped_out(raw,spec,x,ids,scores,plan,mid,parts,out,*,tile=4):
+def grouped_out(raw,spec,x,ids,scores,plan,mid,parts,out,*,tile=4,tiled=False):
     """Device compact grouping, two projection kernels, ordered reduction.
 
     Invalid device IDs yield NaN for the token without dereferencing the
@@ -100,7 +100,7 @@ def grouped_out(raw,spec,x,ids,scores,plan,mid,parts,out,*,tile=4):
     if not raw.is_cuda or not extension_available("packed_grouped_moe_out"):
         raise RuntimeError("Grouped CUDA extension unavailable")
     torch.ops.strata_kitchen.packed_grouped_moe_out(raw,x,ids,scores,plan,mid,parts,out,
-        tuple(BLOCK_BYTES).index(spec.gate_up_format),tuple(BLOCK_BYTES).index(spec.down_format),tile)
+        tuple(BLOCK_BYTES).index(spec.gate_up_format),tuple(BLOCK_BYTES).index(spec.down_format),tile,tiled)
     return out
 
 

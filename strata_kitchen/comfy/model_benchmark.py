@@ -87,7 +87,8 @@ def run_model(output_dir,model_path,iterations=50,repeats=3,include_fused=False,
         def assembled(i,staged,available):
             report["assembly_progress"].append({"layer":i,"staged_bytes":staged,"host_available_bytes":available})
             save()
-        model=Qwen4TextModel(ckpt,device,check,host_available,on_assembly=assembled)
+        model=Qwen4TextModel(ckpt,device,check,host_available,on_assembly=assembled,
+            tile_experts=prompt_options is not None and prompt_options.get('profile')=='native_integration')
         if prompt_options is not None and prompt_options.get("profile") in ("long_context","native_integration","native_integration_fp32","native_integration_q81"):
             model.enable_sparse_qsa(8192)
         report["assembly_seconds"]=perf_counter()-start;report["budget"]=model.budget

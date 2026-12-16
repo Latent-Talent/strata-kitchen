@@ -38,8 +38,9 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
     summary=report["autonomous"]
     summary['tensorcore_qsa']=model.tensorcore_qsa
     summary['activation_mode']=native_mode
+    summary['repacked_expert_bytes']=sum(slab.spec.experts*slab.spec.stride for slab in model.blocks if slab.tiled_experts)
     summary['repacked_q8_bytes']=sum(e.size for slab in model.blocks for e in slab.entries.values() if e.layout=='q8_planes16')
-    if native_mode=='strata_i8':summary['selected_target']+='+hybrid_native_gu_q81+wide_dense_tile+q81_reuse+long_k4+q8_planes16+exact_dense_i8+shared_gu_pair+coalesced_gdn+gdn_finish_q81'
+    if native_mode=='strata_i8':summary['selected_target']+='+hybrid_native_gu_q81+wide_dense_tile+q81_reuse+long_k4+q8_planes16+expert_tiles16+exact_dense_i8+shared_gu_pair+coalesced_gdn+gdn_finish_q81'
     if native_mode!='fp32':summary['selected_target']=summary['selected_target'].replace('strata_bitplane_fp32','strata_bitplane_q81')+'+'+native_mode
     if model.tensorcore_qsa:summary['selected_target']+='+strata_tf32_qsa'
     rendered,ids=encode_chat(tokenizer,prompt)
