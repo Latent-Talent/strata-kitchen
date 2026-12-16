@@ -661,6 +661,62 @@ __global__ void grouped_gu_quant(const uint8_t* raw,const uint8_t* x,const int32
     }
 }
 
+// Full-warp fused gate/up + SwiGLU + Q8_1 for speculative windows.
+// Each warp produces four rows with the same arithmetic as grouped_q81.
+// This keeps the CTA at 256 threads rather than 1024 and does not alter
+// the quantized dot or warp reduction order. Inspired by Strata native GU.
+template<int F,int B,int TILE>
+__global__ void grouped_gu_quant_warp(const uint8_t* raw,const uint8_t* x,const int32_t* plan,
+                float* mid,uint8_t* hq,int e,int k,int64_t h,int64_t f,int64_t stride) {
+    const int group_id=blockIdx.y;
+    if(group_id>=plan[0])return;
+    __shared__ uint32_t grid[512];
+    __shared__ float values[TILE][32];
+    if constexpr(F==2) for(int i=threadIdx.x;i<512;i+=blockDim.x)grid[i]=iq3[i];
+    __syncthreads();
+    const int lane=threadIdx.x&31,warp=threadIdx.x>>5;
+    const int64_t rb=h/256*B,ab=h/32*36;
+    const int32_t* groups=plan+1;
+    const int32_t* starts=groups+e;
+    const int32_t* entries=starts+e+1;
+    const uint8_t* blob=raw+int64_t(groups[group_id])*stride;
+    for(int first=starts[group_id];first<starts[group_id+1];first+=TILE) {
+        const int n=min(TILE,starts[group_id+1]-first);
+        int ent[TILE]={};
+        const uint8_t* a[TILE]={};
+        #pragma unroll
+        for(int t=0;t<TILE;++t)if(t<n) {
+            ent[t]=entries[first+t];a[t]=x+int64_t(ent[t]/k)*ab;
+        }
+        #pragma unroll
+        for(int j=0;j<4;++j){
+            const int r=warp+j*8;
+            const int64_t row=int64_t(blockIdx.x)*32+r;
+            const uint8_t* wr=blob+row*rb;
+            const uint8_t* ur=blob+(f+row)*rb;
+            float s[TILE]={},u[TILE]={};
+            const int g=lane&7;
+            for(int64_t b=lane>>3;b<h/256;b+=4)
+                full_group_dot<F,TILE,true>(wr+b*B,ur+b*B,g,a,n,b,grid,s,u);
+            #pragma unroll
+            for(int t=0;t<TILE;++t)if(t<n){
+                for(int d=16;d;d>>=1){
+                    s[t]+=__shfl_down_sync(0xffffffff,s[t],d);
+                    u[t]+=__shfl_down_sync(0xffffffff,u[t],d);
+                }
+                if(lane==0){
+                    float v=(s[t]/(1.f+expf(-s[t])))*u[t];
+                    values[t][r]=v;
+                    mid[int64_t(ent[t])*f+row]=v;
+                }
+            }
+        }
+        __syncthreads();
+        if(warp<n)q81_store(values[warp][lane],hq+(int64_t(ent[warp])*(f/32)+blockIdx.x)*36,lane);
+        __syncthreads();
+    }
+}
+
 void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at::Tensor& ids,
                         const at::Tensor& scores,at::Tensor plan,at::Tensor mid,at::Tensor parts,at::Tensor out,at::Tensor xq,at::Tensor hq,
                         int64_t gu_fmt,int64_t down_fmt,int64_t tile,bool group32,int64_t fused_subwarp) {
@@ -669,7 +725,7 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
     check(scores,dev,at::kFloat);check(plan,dev,at::kInt);check(mid,dev,at::kFloat);
     check(parts,dev,at::kFloat);check(out,dev,at::kFloat);check(xq,dev,at::kByte);check(hq,dev,at::kByte);
     TORCH_CHECK(gu_fmt>=0&&gu_fmt<=3&&down_fmt>=0&&down_fmt<=3&&(tile==1||tile==4),"Invalid packed formats or tile");
-    TORCH_CHECK((fused_subwarp==0||fused_subwarp==8||fused_subwarp==16)&&(!fused_subwarp||group32),"Fused quantization requires group32 and subwarp 8 or 16");
+    TORCH_CHECK((fused_subwarp==0||fused_subwarp==8||fused_subwarp==16||fused_subwarp==32)&&(!fused_subwarp||group32),"Fused quantization requires group32 and subwarp 8 or 16");
     TORCH_CHECK(raw.dim()==2&&x.dim()==2&&ids.dim()==2&&scores.dim()==2&&plan.dim()==1&&mid.dim()==3&&parts.dim()==3&&out.dim()==2,
                 "Invalid routed dimensions");
     const int64_t e=raw.size(0),t=x.size(0),h=x.size(1),k=ids.size(1),f=mid.size(2);
@@ -708,11 +764,18 @@ void packed_q81_moe_out_cuda(const at::Tensor& raw,const at::Tensor& x,const at:
     #define FRUN(TILE,SUB) if(gu_fmt==0) {FGU(0,144,TILE,SUB);} else if(gu_fmt==1) {FGU(1,136,TILE,SUB);} else if(gu_fmt==2) {FGU(2,110,TILE,SUB);} else {FGU(3,144,TILE,SUB);} \
         C10_CUDA_KERNEL_LAUNCH_CHECK(); \
         if(down_fmt==0) {DOWN(0,144,TILE,true);} else if(down_fmt==1) {DOWN(1,136,TILE,true);} else if(down_fmt==2) {DOWN(2,110,TILE,true);} else {DOWN(3,144,TILE,true);}
-    if(fused_subwarp==8) {if(tile==1) {FRUN(1,8)} else {FRUN(4,8)}}
+    #define WGU(F,B,TILE) grouped_gu_quant_warp<F,B,TILE><<<dim3(static_cast<unsigned>(f/32),cap),256,0,stream>>>(raw.data_ptr<uint8_t>(),xq.data_ptr<uint8_t>(),plan.data_ptr<int32_t>(),mid.data_ptr<float>(),hq.data_ptr<uint8_t>(),int(e),int(k),h,f,stride)
+    #define WRUN(TILE) if(gu_fmt==0) {WGU(0,144,TILE);} else if(gu_fmt==1) {WGU(1,136,TILE);} else if(gu_fmt==2) {WGU(2,110,TILE);} else {WGU(3,144,TILE);} \
+        C10_CUDA_KERNEL_LAUNCH_CHECK(); \
+        if(down_fmt==0) {DOWN(0,144,TILE,true);} else if(down_fmt==1) {DOWN(1,136,TILE,true);} else if(down_fmt==2) {DOWN(2,110,TILE,true);} else {DOWN(3,144,TILE,true);}
+    if(fused_subwarp==32) {if(tile==1) {WRUN(1)} else {WRUN(4)}}
+    else if(fused_subwarp==8) {if(tile==1) {FRUN(1,8)} else {FRUN(4,8)}}
     else if(fused_subwarp==16) {if(tile==1) {FRUN(1,16)} else {FRUN(4,16)}}
     else if(group32) {if(tile==1) {RUN(1,true)} else {RUN(4,true)}}
     else {if(tile==1) {RUN(1,false)} else {RUN(4,false)}}
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    #undef WRUN
+    #undef WGU
     #undef FRUN
     #undef FGU
     #undef RUN

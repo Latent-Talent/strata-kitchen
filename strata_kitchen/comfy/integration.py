@@ -12,13 +12,15 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
     policy(model,"runtime_hc_reuse")
     model.pool_kv=True
     model.strata_router=True
-    model.tensorcore_q8=True
+    # Previous full prompt report showed no prefill benefit from Q8 WMMA.
+    model.tensorcore_q8=False
+    model.native_verify_moe=True
     model.replay_gdn=True
     model.indexed_cuda=True
     model.qsa_query_tile=32
     model.attention_mode="gqa"
     report["prompt_benchmarks"]=[]
-    report["autonomous"]={"profile":profile,"cases":[],"selected_target":"runtime_hc_reuse+fp16_kv+native_radix_qsa+gdn_device_commit+strata_router_bf16+q8_tc_prefill"}
+    report["autonomous"]={"profile":profile,"cases":[],"selected_target":"runtime_hc_reuse+fp16_kv+native_radix_qsa+gdn_device_commit+strata_router_bf16+warp_fused_verify_moe"}
     summary=report["autonomous"]
     rendered,ids=encode_chat(tokenizer,prompt)
     tasks=[(prompt,rendered,ids,min(max_new,128),stops)]

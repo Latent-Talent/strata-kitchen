@@ -135,6 +135,7 @@ class SlabView:
         self.scratch=scratch
         self.native_bf16=False
         self.tensorcore_q8=False
+        self.native_verify_moe=False
         self._q81_source=None
         self._q81_codes=None
 
@@ -200,6 +201,7 @@ class SlabView:
         else:
             plan,mid,parts,out,xq,hq=buffers
             sub={"group32":0,"fused8":8,"fused16":16}.get(self.mode,(8 if spec.gate_up_format=="Q4_0" else 16) if t==1 else 0)
+            if self.native_verify_moe and 2<=t<=16:sub=32
             q81_moe_out(raw,spec,a,ids,scores,plan,mid,parts,out,xq,hq,group32=True,fused_subwarp=sub)
         return out
 
@@ -238,6 +240,7 @@ class Qwen4TextModel(torch.nn.Module):
         self.fast_routing=False
         self.strata_router=False
         self.tensorcore_q8=False
+        self.native_verify_moe=False
         self.profile_callback=None
         if ckpt.architecture!="qwen4exp" or ckpt.nextn_predict_layers!=1:raise ValueError("Expected qwen4exp with one MTP block")
         reader=ckpt.readers[0];prefix=ckpt.architecture+"."
@@ -525,7 +528,7 @@ class Qwen4TextModel(torch.nn.Module):
 
     def _block_view(self,v,h,state,i,positions,ple=None,rope=None):
         """Execute with an already acquired native slab; no lease escapes."""
-        v.native_bf16=self.strata_router;v.tensorcore_q8=self.tensorcore_q8
+        v.native_bf16=self.strata_router;v.tensorcore_q8=self.tensorcore_q8;v.native_verify_moe=self.native_verify_moe
         if ple is not None:
             h=self.ple(v,h,ple,state,i)
             self._mark("ple_done")
@@ -557,7 +560,7 @@ class Qwen4TextModel(torch.nn.Module):
         with ops.CastBiasWeightContext(slab.bank,input=None,dtype=torch.uint8,device=h.device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
             if bias is not None or raw.device!=h.device:raise RuntimeError("Invalid output mixer lease")
             v=SlabView(slab,raw,self.mode,self.dense_tile)
-            v.native_bf16=self.strata_router;v.tensorcore_q8=self.tensorcore_q8
+            v.native_bf16=self.strata_router;v.tensorcore_q8=self.tensorcore_q8;v.native_verify_moe=self.native_verify_moe
             x,_=self.mix(v,h,"nextn.hc_head" if mtp else "output_hc",output=True)
             if not mtp:out=v.linear("output.weight",x)
             del v,raw
@@ -602,7 +605,7 @@ class Qwen4TextModel(torch.nn.Module):
         with ops.CastBiasWeightContext(slab.bank,input=None,dtype=torch.uint8,device=e.device,bias_dtype=torch.uint8,offloadable=True) as (raw,bias):
             if bias is not None or raw.device!=e.device:raise RuntimeError("Invalid MTP input lease")
             v=SlabView(slab,raw,self.mode,self.dense_tile,self.runtime_optimized,state if self.reuse_workspace else None)
-            v.native_bf16=self.strata_router;v.tensorcore_q8=self.tensorcore_q8
+            v.native_bf16=self.strata_router;v.tensorcore_q8=self.tensorcore_q8;v.native_verify_moe=self.native_verify_moe
             hn=rms(previous_hidden.flatten(1),v.plain("nextn.hnorm.weight"),self.eps).reshape_as(previous_hidden)
             en=rms(e,v.plain("nextn.enorm.weight"),self.eps)[:,None,:].expand_as(hn)
             h=v.linear("nextn.eh_proj.weight",torch.cat((en,hn),dim=-1))
