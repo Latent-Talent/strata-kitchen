@@ -1,6 +1,6 @@
 # Strata Kitchen
 
-**Status: Phase 4 grouped routed expert prototype — standalone SM89 CUDA MoE reduction and Gated DeltaNet, and initial headless and live native AIMDO integration qualified on RTX 4090. Phase 3 packed matvec and native lease hardware qualification passed; Strata-layout grouped routed MoE implemented, hardware qualification pending. Opt-in diagnostics; no automatic model acceleration.**
+**Experimental Qwen4 GGUF text loader for SM89 with dynamic AIMDO. The benchmark has passed on RTX 4090. Live Generate Text validation is pending.**
 
 An optional, in-process ComfyUI acceleration extension combining selected Strata CUDA algorithms and kernels with Comfy Kitchen's operation dispatch and ComfyUI's model/state memory management. First target: Qwen4-35B-A3B on NVIDIA Ada SM89 (RTX 4090, 24 GiB), then other native LLM architectures. The project is independent of Latent-Talent/ComfyUI-Native-LLM-API and its Qwen4 development branch.
 
@@ -57,8 +57,24 @@ A self-contained SM89 kernel proof with an existing native equivalent or a refer
 
 ## Installation
 
-The Phase 2 development branch registers opt-in diagnostic nodes. Build the extension explicitly with the existing ComfyUI environment; see [Phase 1 build](docs/PHASE_1.md), [native integration](docs/PHASE_2.md) and [one-run Test & Benchmark node](docs/QUALIFICATION_NODE.md). No dependency installers, binaries or model weights are shipped. No automatic acceleration yet.
+The Phase 2 development branch registers an opt-in loader and diagnostic nodes. Build the extension explicitly with the existing ComfyUI environment; see [Phase 1 build](docs/PHASE_1.md), [native integration](docs/PHASE_2.md) and [one-run Test & Benchmark node](docs/QUALIFICATION_NODE.md). No dependency installers, binaries or model weights are shipped. No automatic acceleration yet.
 
 ## Actual Qwen4 GGUF checkpoint benchmarking
 
-See [Checkpoint Benchmark](docs/CHECKPOINT_BENCHMARK.md) for the real packed weight loader, opt-in routed module, native AIMDO checkpoint benchmark and optional external full-model reference. Full native Qwen4 generation is not yet supported by this custom node.
+See [Checkpoint Benchmark](docs/CHECKPOINT_BENCHMARK.md) for the real packed weight loader, opt-in routed module, native AIMDO checkpoint benchmark and optional external full-model reference.
+
+## Generate Text with Strata
+
+Use **Strata Kitchen — Load Qwen4 CLIP (GGUF)** with the same local Qwen4exp
+IQ4_XS GGUF used for native_integration. Enter the first shard path. The
+compiled extension is required. Connect CLIP to **Generate Text**, then
+connect generated_text to a text display. Set sampling off, MTP auto (K4)
+and max_length 128. MTP off runs graph greedy. Compare both outputs using
+the same prompt. Check that changing only the prompt does not log another
+assembly. Native eviction can require reloading banks. Losing the loader
+cache entry requires a fresh assembly, including CPU tables and scratch files.
+
+The 8192-token limit includes the rendered prompt and output budget.
+Single-turn text only. No sampling, penalties, media, diffusion conditioning,
+weight patches or conversation-state continuation. Previews use ComfyUI's
+token_stream reporter when available. No global loader or API hooks.

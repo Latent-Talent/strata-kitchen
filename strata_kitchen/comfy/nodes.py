@@ -1,4 +1,4 @@
-"""Only an explicit diagnostic node is registered in Phase 2."""
+"""Explicit Strata Kitchen nodes. No global loader hooks."""
 import json
 import logging
 
@@ -135,12 +135,34 @@ class StrataKitchenCheckpointBenchmark:
         return {"ui":{"text":messages},"result":(str(path),report["status"])}
 
 
+class StrataKitchenQwen4Loader:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required":{"model_path":("STRING",{"default":"~/ComfyUI/models/LLM/Qwen4-Unbound/IQ4_XS/Qwen4-35B-A3B-Unbound-IQ4_XS-00001-of-00002.gguf"}),}}
+
+    RETURN_TYPES = ("CLIP",)
+    FUNCTION = "load"
+    CATEGORY = "Strata Kitchen"
+    DESCRIPTION = "Qwen4 GGUF text only. Connect to Generate Text with sampling off. MTP auto selects K4."
+
+    @classmethod
+    def IS_CHANGED(cls, model_path):
+        from ..checkpoint import split_paths
+        return tuple((str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in split_paths(model_path))
+
+    def load(self, model_path):
+        from .clip_loader import load_clip
+        return (load_clip(model_path),)
+
+
 NODE_CLASS_MAPPINGS = {
+    "StrataKitchenQwen4Loader": StrataKitchenQwen4Loader,
     "StrataKitchenCheckpointBenchmark": StrataKitchenCheckpointBenchmark,
     "StrataKitchenMemoryProbe": StrataKitchenMemoryProbe,
     "StrataKitchenQualification": StrataKitchenQualification,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "StrataKitchenQwen4Loader": "Strata Kitchen — Load Qwen4 CLIP (GGUF)",
     "StrataKitchenCheckpointBenchmark": "Strata Kitchen — Checkpoint Benchmark",
     "StrataKitchenMemoryProbe": "Strata Kitchen — Native Memory Probe",
     "StrataKitchenQualification": "Strata Kitchen — Test & Benchmark",

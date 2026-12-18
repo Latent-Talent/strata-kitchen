@@ -5,7 +5,7 @@ from .graph_runtime import TargetGraphs
 from .autonomous_benchmark import prefill_sequence,sync
 from .prompt_benchmark import pick
 
-def generate_graph_greedy(model,ids,stops,max_new,check):
+def generate_graph_greedy(model,ids,stops,max_new,check,*,on_tokens=None):
     if len(ids)<2 or max_new<1 or len(ids)+max_new>model.max_context:
         raise ValueError("Invalid graph greedy request")
     state=RequestState()
@@ -20,6 +20,7 @@ def generate_graph_greedy(model,ids,stops,max_new,check):
             check()
             if token in stops:stop=token;break
             output.append(token)
+            if on_tokens is not None:on_tokens((token,))
             if len(output)==max_new:break
             start=perf_counter()
             enabled=bool(dense or state.position>=model.qsa_budget+4) and state.position+8<=min(model.max_context,dense or model.max_context)

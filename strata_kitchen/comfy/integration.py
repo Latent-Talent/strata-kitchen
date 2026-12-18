@@ -5,8 +5,7 @@ from ..tokenizer import encode_chat
 from ..ops import extension_available
 import torch
 
-def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,include_fast,temperature,
-                    check,save,report,snapshot,profile="native_integration",guard=lambda:None):
+def configure_native(model,profile="native_integration"):
     if not all(extension_available(op) for op in ("qsa_indexed_out","qsa_select_out","qsa_select_dev_out","gdn_verify_out","gdn_commit_dev","strata_route_out","strata_bf16_out","dense_q8_tc_out","vhead_repack_out","vhead_argmax_out","strata_f32_out","strata_row_rms_out","strata_row_dot_out","dense_i8_exact_out","shared_gu_pair_out","gdn_finish_quant_out","dense_q8_planes_out","hc_norm_quant_out","hc_mix_quant_out")):
         raise RuntimeError("Rebuild extension for indexed QSA and restart")
     policy(model,"runtime_hc_reuse")
@@ -33,6 +32,11 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
     model.indexed_cuda=True
     model.qsa_query_tile=32
     model.attention_mode="gqa"
+    return native_mode
+
+def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,include_fast,temperature,
+                    check,save,report,snapshot,profile="native_integration",guard=lambda:None):
+    native_mode=configure_native(model,profile)
     report["prompt_benchmarks"]=[]
     report["autonomous"]={"profile":profile,"cases":[],"selected_target":"runtime_hc_reuse+fp16_kv+native_radix_qsa+gdn_device_commit+strata_router_bf16+target_verify_graph+device_draft_refresh_chain+short_dense_graph+strata_bitplane_fp32"}
     summary=report["autonomous"]
