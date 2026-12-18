@@ -72,7 +72,12 @@ def run_integration(model,tokenizer,stops,prompt,max_new,run_suite,repeats,inclu
                     data["same_as_greedy"]=same_output(ref,data)
 
                 else:
-                    data=generate_window(model,t,eos,budget,check,depth,"prefix",prefill_chunk=512)
+                    streamed=[]
+                    data=generate_window(model,t,eos,budget,check,depth,"prefix",prefill_chunk=512,
+                                         on_tokens=streamed.extend)
+                    data["stream_matches_output"]=streamed==data["generated_ids"]
+                    if not data["stream_matches_output"]:
+                        raise QualificationFailure("Streamed IDs differ from committed output")
                     data["same_as_greedy"]=same_output(ref,data)
 
                 data.update(kind=kind,mode=summary["selected_target"],repeat=0,response=tokenizer.decode(data["generated_ids"],skip_special_tokens=True))

@@ -131,7 +131,8 @@ def prefill_sequence(model,ids,state,check,chunk=256,retain_hidden=True):
         if retain_hidden:chunks.append(h)
     return y,torch.cat(chunks,0) if retain_hidden else h
 
-def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_mode=None,prefill_chunk=512):
+def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_mode=None,prefill_chunk=512,*,on_tokens=None):
+    """Emit immutable deltas of confirmed IDs only. Callback errors abort generation."""
     if depth not in (1,2,4,6,8,"adaptive","cost") or commit not in ("prefix","replay"):raise ValueError("Invalid speculative strategy")
     if len(ids)<2 or max_new<1 or len(ids)+max_new>model.max_context:raise ValueError("Prompt exceeds bounded context")
     if commit=="prefix" and model.gdn_mode!="window":raise ValueError("Prefix commit requires window GDN")
@@ -156,6 +157,8 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
     draft_graph=None;draft_graph_runs=0;draft_graph_captures=0
     draft_refresh_runs=0;draft_refresh_captures=0
     dense_cap=min(model.qsa_budget,((len(ids)+max_new+8+127)//128)*128) if len(ids)+max_new+8<=model.qsa_budget else 0
+    if first not in stops and on_tokens is not None:
+        on_tokens((first,))
     if first in stops:stop=first
     elif max_new==1:generated.append(first)
     else:
@@ -171,6 +174,8 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
                 check()
                 if token in stops:stop=token;break
                 generated.append(token)
+                if on_tokens is not None and len(generated)>1:
+                    on_tokens((token,))
                 if len(generated)>=max_new:break
                 start=perf_counter()
                 dt=pending_tokens+[token]
@@ -279,6 +284,8 @@ def generate_window(model,ids,stops,max_new,check,depth=1,commit="prefix",draft_
                     "kept":keep,"requested_depth":requested,"draft_ms":(after_draft-start)*1000,"verify_ms":(after_verify-after_draft)*1000,
                     "commit_ms":(perf_counter()-after_verify)*1000,"wall_ms":(perf_counter()-start)*1000})
                 del saved,vy,vh
+                if on_tokens is not None and pending_tokens:
+                    on_tokens(tuple(pending_tokens))
                 if len(generated)-segment_tokens>=128:
                     sync(model);now=perf_counter()
                     result["decode_segments"].append({"generated":len(generated),"tokens":len(generated)-segment_tokens,"seconds":now-segment_start,"tokens_per_second":(len(generated)-segment_tokens)/max(now-segment_start,1e-9),"draft_tried":result["draft_tried"]-segment_tried,"draft_accepted":result["draft_accepted"]-segment_accepted})

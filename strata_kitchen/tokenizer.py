@@ -70,9 +70,14 @@ def build_tokenizer(ckpt):
                         "special_tokens":len(special_ids),"stop_ids":sorted(stops),
                         "chat_template":template,"known_prompt_parity":True}
 
-def encode_chat(tokenizer,prompt):
-    rendered=tokenizer.apply_chat_template([{"role":"user","content":prompt}],
-                tokenize=False,add_generation_prompt=True,enable_thinking=False)
+def encode_chat(tokenizer,prompt,*,thinking=False,system_prompt=""):
+    messages=[]
+    if system_prompt:
+        messages.append({"role":"system","content":system_prompt})
+    messages.append({"role":"user","content":prompt})
+    rendered=tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True,
+        enable_thinking=thinking, reasoning_effort="high" if thinking else "off")
     ids=tokenizer.encode(rendered,add_special_tokens=False)
     if not ids:raise ValueError("Empty rendered prompt")
     return rendered,ids
